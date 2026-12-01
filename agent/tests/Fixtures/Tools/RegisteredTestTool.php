@@ -7,10 +7,11 @@ namespace Quansitech\Cmf\Agent\Tests\Fixtures\Tools;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
-use Packstub\Agents\Mcp\AgentTool;
+use Quansitech\Cmf\Agent\CmfAgentTool;
+use Quansitech\Cmf\Agent\ToolRejection;
 
 #[IsReadOnly]
-final class RegisteredTestTool extends AgentTool
+final class RegisteredTestTool extends CmfAgentTool
 {
     protected string $name = 'registered_test_tool';
 
@@ -18,11 +19,15 @@ final class RegisteredTestTool extends AgentTool
 
     public function schema(JsonSchema $schema): array
     {
-        return [];
+        return ['reject' => $schema->boolean()];
     }
 
-    protected function run(Request $request): array
+    protected function execute(Request $request): array
     {
+        if ($request->get('reject')) {
+            throw new ToolRejection('请刷新记录后重试。');
+        }
+
         return ['ok' => true];
     }
 }

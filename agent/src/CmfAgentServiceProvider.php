@@ -4,11 +4,22 @@ declare(strict_types=1);
 
 namespace Quansitech\Cmf\Agent;
 
+use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Foundation\Exceptions\Handler;
 use Illuminate\Routing\Events\RouteMatched;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
 use Packstub\Agents\Http\Middleware\AuthenticateAgent;
+use Packstub\Agents\Jobs\RunAgentTurn;
+use Packstub\Agents\Support\AgentToolLog;
+use Packstub\Agents\Support\AgentTurns;
+use Packstub\FilamentAgents\Pages\AgentAccess;
+use PDOException;
 use Quansitech\Cmf\Agent\Http\AuthorizeMcpAccess;
+use Quansitech\Cmf\Agent\Support\SafeAgentToolLog;
+use Quansitech\Cmf\Agent\Support\SafeAgentTurns;
 use Quansitech\Cmf\Core\Cmf;
+use Throwable;
 
 final class CmfAgentServiceProvider extends ServiceProvider
 {
@@ -29,9 +40,12 @@ final class CmfAgentServiceProvider extends ServiceProvider
         $permissions[AgentPlugin::MANAGE_TOKENS] ??= '管理 Agent 授权令牌';
         config(['filament-shield.custom_permissions' => $permissions]);
 
-        // Packstub 自带 /mcp 端点；仅在宿主显式关闭时才禁用。
+        // Packstub 自带 /mcp 端点；由宿主按需开启。
         $this->app->booting(function (): void {
-            if (! (bool) config('cmf-agent.enable_packstub_mcp', true)) {
+            $this->app->scoped(AgentToolLog::class, SafeAgentToolLog::class);
+            $this->app->bind(AgentTurns::class, SafeAgentTurns::class);
+
+            if (! (bool) config('cmf-agent.enable_packstub_mcp', false)) {
                 config(['packstub-agents.mcp.enabled' => false]);
 
                 return;
@@ -44,8 +58,20 @@ final class CmfAgentServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        $this->callAfterResolving(ExceptionHandler::class, static function (ExceptionHandler $handler): void {
+            if ($handler instanceof Handler) {
+                $handler->reportable(self::reportAgentDatabaseFailure(...));
+            }
+        });
+
         // Cached routes can predate the authorization middleware or the current MCP settings.
         $this->app['events']->listen(RouteMatched::class, static function (RouteMatched $event): void {
+            if ($event->route->getActionName() === AgentAccess::class) {
+                abort_unless(AgentPlugin::tokenPageEnabled(), 404);
+
+                return;
+            }
+
             if (! $event->request->isMethod('POST')) {
                 return;
             }
@@ -57,12 +83,32 @@ final class CmfAgentServiceProvider extends ServiceProvider
                 return;
             }
 
-            abort_unless(config('cmf-agent.enable_packstub_mcp', true) && config('packstub-agents.mcp.enabled', true), 404);
+            abort_unless(config('cmf-agent.enable_packstub_mcp', false) && config('packstub-agents.mcp.enabled', true), 404);
             abort_unless(in_array(AuthorizeMcpAccess::class, $middleware, true), 503);
         });
 
         $this->publishes([
             __DIR__.'/../config/cmf-agent.php' => config_path('cmf-agent.php'),
         ], 'cmf-agent-config');
+    }
+
+    private static function reportAgentDatabaseFailure(Throwable $exception): ?bool
+    {
+        // Limit this reporting override to database failures raised inside a Packstub turn.
+        for ($cause = $exception; $cause !== null; $cause = $cause->getPrevious()) {
+            if (! $cause instanceof PDOException) {
+                continue;
+            }
+
+            foreach ($cause->getTrace() as $frame) {
+                if (($frame['class'] ?? null) === RunAgentTurn::class) {
+                    Log::warning('CMF Agent turn database operation failed.', ['exception_type' => $cause::class]);
+
+                    return false;
+                }
+            }
+        }
+
+        return null;
     }
 }

@@ -69,7 +69,6 @@ abstract class TestCase extends Orchestra
         $app['config']->set('cmf-agent.driver', 'sync');
         $app['config']->set('cmf-agent.tools', []);
 
-        $app['config']->set('packstub-agents.mcp.enabled', false);
         $app['config']->set('packstub-agents.tool_log.enabled', false);
     }
 
@@ -84,7 +83,6 @@ abstract class TestCase extends Orchestra
         DiscoveredAgentTools::flush();
 
         parent::setUp();
-        config(['cmf-agent.tools' => []]);
 
         Filament::setCurrentPanel(Filament::getPanel('admin'));
     }

@@ -5,9 +5,14 @@ declare(strict_types=1);
 namespace Quansitech\Cmf\Agent\Tests\Feature;
 
 use Filament\Facades\Filament;
+use Illuminate\Foundation\Auth\User;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Route;
 use InvalidArgumentException;
+use Packstub\FilamentAgents\Pages\AgentAccess;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\Support\DiscoveredAgentTools;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\DuplicateRegisteredTestTool;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\RegisteredTestTool;
 use Quansitech\Cmf\Agent\Tests\TestCase;
@@ -95,6 +100,42 @@ final class AgentToolTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
 
         AgentPlugin::toolClasses();
+    }
+
+    public function test_explicit_tool_initialization_failure_reports_the_configuration_error(): void
+    {
+        $failure = new \RuntimeException('Broken dependency');
+        $this->app->bind(RegisteredTestTool::class, static fn () => throw $failure);
+        config(['cmf-agent.tools' => [RegisteredTestTool::class]]);
+
+        try {
+            AgentPlugin::toolClasses();
+            $this->fail('An explicitly configured tool failed to initialize.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString(RegisteredTestTool::class, $exception->getMessage());
+            $this->assertSame($failure, $exception->getPrevious());
+        }
+    }
+
+    public function test_default_boot_does_not_register_mcp_or_the_token_page(): void
+    {
+        $this->assertFalse(config('cmf-agent.enable_packstub_mcp'));
+        $this->assertFalse(Route::has('filament.admin.pages.agent-access'));
+        $this->assertFalse(AgentAccess::canAccess());
+        $this->assertNotContains('mcp', array_map(fn ($route): string => $route->uri(), Route::getRoutes()->getRoutes()));
+        $this->postJson('/mcp')->assertNotFound();
+    }
+
+    public function test_token_page_requires_a_user_model_that_can_mint_tokens(): void
+    {
+        Gate::define(AgentPlugin::MANAGE_TOKENS, static fn (): bool => true);
+        $this->actingAs(new User, 'web');
+        config(['cmf-agent.enable_packstub_mcp' => true, 'packstub-agents.mcp.enabled' => true]);
+
+        $this->assertFalse(AgentAccess::canAccess());
+
+        $this->actingAs(new TestUser, 'web');
+        $this->assertTrue(AgentAccess::canAccess());
     }
 
     public function test_agent_plugin_registers_packstub_agents_on_admin_panel(): void
