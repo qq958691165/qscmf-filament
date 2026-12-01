@@ -9,6 +9,8 @@ use Illuminate\Foundation\Auth\User;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Route;
 use InvalidArgumentException;
+use Packstub\Agents\Facades\Agents;
+use Packstub\Agents\Mcp\Tools\DrawChart;
 use Packstub\FilamentAgents\Pages\AgentAccess;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\Support\DiscoveredAgentTools;
@@ -120,6 +122,7 @@ final class AgentToolTest extends TestCase
     public function test_default_boot_does_not_register_mcp_or_the_token_page(): void
     {
         $this->assertFalse(config('cmf-agent.enable_packstub_mcp'));
+        $this->assertSame([DrawChart::class], Agents::toolClasses());
         $this->assertFalse(Route::has('filament.admin.pages.agent-access'));
         $this->assertFalse(AgentAccess::canAccess());
         $this->assertNotContains('mcp', array_map(fn ($route): string => $route->uri(), Route::getRoutes()->getRoutes()));

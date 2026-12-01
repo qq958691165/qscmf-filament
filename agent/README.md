@@ -207,9 +207,17 @@ return [
 
 已有的自定义工具请在部署前改为继承 `CmfAgentTool`，将原来的 `run()` 改名为 `execute()`。如果旧类覆写了 `handle()`，先把业务逻辑移到 `execute()`，再移除该覆写。新基类的 `handle()` 和 `run()` 都是 `final`。未迁移的显式配置会抛出配置错误，自动发现会跳过仍继承旧基类的工具。上游 `packstub-agents:tool` 生成的工具也需要按上述步骤调整后再注册。
 
-工具执行中的意外异常会返回固定提示。写工具执行结束后，如果结果转换或编码失败，响应会带 `executed: true` 和 `result_available: false`。此时先查询业务状态再决定是否重试，写工具仍应按业务需要实现幂等保护。需要给调用者明确的业务提示时，可抛出 `Quansitech\Cmf\Agent\ToolRejection`，例如提示刷新记录后重试。只在业务拒绝和验证错误中使用可以公开的文案，避免放入底层异常原文或敏感值。
+工具执行阶段的 `Quansitech\Cmf\Agent\ToolRejection` 和 Laravel `ValidationException` 会将业务拒绝或验证提示返回给调用者，请只使用可以公开的文案。`RuntimeException`、`InvalidArgumentException` 等其他异常只返回通用提示“工具执行失败。”。写工具执行业务完成后，如果结果转换或编码失败，响应会带 `executed: true` 和 `result_available: false`。此时先查询业务状态再决定是否重试，写工具仍应按业务需要实现幂等保护。
 
 Packstub 工具日志默认记录参数和结果。按业务数据设置 `AGENT_TOOL_LOG`、`AGENT_TOOL_LOG_RESULTS` 和 `AGENT_REDACT`。
+
+CMF 助手和 Packstub MCP 的内置 `tools/call` 使用同一套工具响应处理。采用 Packstub 标准 `AgentTool::handle()` 的工具会自动接入，包括默认注册的 `draw-chart`、有 `AgentResource` 时注册的 `show-table`，以及启用知识库查询后注册的 `search-knowledge-base`。工具保留原有名称、参数、返回结构和授权检查。直接继承 Laravel MCP `Tool` 或覆盖了 Packstub `handle()` 的工具，须迁移到 `CmfAgentTool`，才能通过内置处理器提供给助手和外部 MCP。标准处理器依赖 Packstub `AgentTool` 执行读写与令牌工具范围检查。
+
+通过 Laravel MCP 的 `Mcp::web()` 启动 Packstub `AgentServer` 或其子类时，内置 `tools/list` 和 `tools/call` 会在 `boot()` 结束且请求已绑定后按原类型解析工具类。在 `boot()` 中重新登记同一个内置处理器也适用。普通调用的工具构造器可注入 `Laravel\Mcp\Request`。若使用 Laravel MCP 的 `ToolSearch` 延迟工具组，构造器按上游行为看到外层请求，请在工具执行方法中读取子调用的参数。
+
+宿主自行提供的 JSON-RPC 处理器或工具集合（例如覆盖 `ServerContext::tools()`）由宿主负责工具解析、授权和响应。STDIO 和非 HTTP transport 也由宿主负责。
+
+嵌入表格与完整表格页使用对应 Filament Resource 的 `canViewAny()`、查询范围和列配置。资源应在查询中限制可见记录，并只配置可以展示的列。
 
 ## 工具读写类型
 

@@ -11,11 +11,13 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
 use Packstub\Agents\Http\Middleware\AuthenticateAgent;
 use Packstub\Agents\Jobs\RunAgentTurn;
+use Packstub\Agents\Mcp\AgentServer;
 use Packstub\Agents\Support\AgentToolLog;
 use Packstub\Agents\Support\AgentTurns;
 use Packstub\FilamentAgents\Pages\AgentAccess;
 use PDOException;
 use Quansitech\Cmf\Agent\Http\AuthorizeMcpAccess;
+use Quansitech\Cmf\Agent\Support\ProtectServerTools;
 use Quansitech\Cmf\Agent\Support\SafeAgentToolLog;
 use Quansitech\Cmf\Agent\Support\SafeAgentTurns;
 use Quansitech\Cmf\Core\Cmf;
@@ -39,6 +41,8 @@ final class CmfAgentServiceProvider extends ServiceProvider
         $permissions = config('filament-shield.custom_permissions', []);
         $permissions[AgentPlugin::MANAGE_TOKENS] ??= '管理 Agent 授权令牌';
         config(['filament-shield.custom_permissions' => $permissions]);
+
+        $this->app->afterResolving(AgentServer::class, ProtectServerTools::apply(...));
 
         // Packstub 自带 /mcp 端点；由宿主按需开启。
         $this->app->booting(function (): void {

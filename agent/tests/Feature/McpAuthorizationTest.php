@@ -81,11 +81,12 @@ final class McpAuthorizationTest extends TestCase
 
     public function test_read_tokens_and_tool_scopes_limit_available_calls(): void
     {
+        Agents::knowledgeBase(using: static fn (): array => []);
         $actor = $this->actor();
         $readToken = $actor->createToken('Read', ['read'])->plainTextToken;
         $scopedToken = $actor->createToken('Scoped', ['write', 'tool:registered_test_tool'])->plainTextToken;
 
-        $this->mcp($readToken)->assertOk()->assertJsonPath('result.tools.0.name', 'registered_test_tool')->assertJsonCount(1, 'result.tools');
+        $this->mcp($readToken)->assertOk()->assertJsonPath('result.tools.0.name', 'registered_test_tool')->assertJsonCount(2, 'result.tools')->assertJsonPath('result.tools.1.name', 'search-knowledge-base');
         $this->mcp($readToken, 'failing_test_tool')->assertStatus(400)->assertJsonPath('error.message', 'Tool [failing_test_tool] not found.');
         $this->mcp($scopedToken, 'registered_test_tool')->assertOk()->assertJsonPath('result.isError', false);
         $this->mcp($scopedToken, 'failing_test_tool')->assertStatus(400);

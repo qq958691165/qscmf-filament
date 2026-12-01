@@ -5,9 +5,34 @@ declare(strict_types=1);
 namespace Quansitech\Cmf\Agent;
 
 use Packstub\Agents\Ai\Agent;
+use Packstub\Agents\Ai\ApprovableTool;
+use Packstub\Agents\Ai\TurnTool;
+use Packstub\Agents\Facades\Agents;
+use Quansitech\Cmf\Agent\Support\ProtectedAgentTool;
 
 final class Assistant extends Agent
 {
+    public function tools(): iterable
+    {
+        $tools = [];
+
+        foreach (Agents::toolClasses() as $class) {
+            if (! ProtectedAgentTool::supports($class)) {
+                continue;
+            }
+
+            $tool = ProtectedAgentTool::forExecution(app($class));
+
+            if (! $tool->eligibleForRegistration()) {
+                continue;
+            }
+
+            $tools[] = $tool->isReadOnly() ? new TurnTool($tool) : new ApprovableTool($tool);
+        }
+
+        return [...$tools, ...$this->providerTools()];
+    }
+
     protected function persona(): string
     {
         return '你是 CMF 后台助手。使用用户的语言回答。';
