@@ -904,4 +904,55 @@ final class ResourceToolsTest extends TestCase
             (array) $response->json('result.tools'),
         ));
     }
+
+    // ---------------------------------------------------------------------
+    // 第六轮：columns_bypass 运行时接线 + 全局/资源 per_page_max 取 min
+    // ---------------------------------------------------------------------
+
+    public function test_global_columns_bypass_is_stripped_from_columns_and_records(): void
+    {
+        // 全局 resource_tools.columns_bypass 必须对每个资源生效，且 list/get 各个出口都不得输出。
+        config(['cmf-agent.resource_tools.columns_bypass' => ['email']]);
+        ResourceToolRegistry::flush();
+
+        $actor = $this->actor();
+        $token = $actor->createToken('Read', ['read'])->plainTextToken;
+        $slug = ResourceToolRegistry::toolNamePrefix(TableTestResource::class);
+
+        $response = $this->callMcpTool($token, $slug.'_list', ['page' => 1])
+            ->assertOk()->assertJsonPath('result.isError', false);
+        $payload = json_decode($response->json('result.content.0.text'), true, flags: JSON_THROW_ON_ERROR);
+
+        $this->assertArrayNotHasKey('email', $payload['columns'], '被 columns_bypass 命中的列不得出现在列清单');
+        $this->assertArrayHasKey('name', $payload['columns'], '未命中的列应保留');
+        foreach ($payload['records'] as $record) {
+            $this->assertArrayNotHasKey('email', $record, '被 columns_bypass 命中的字段不得出现在记录里');
+        }
+
+        $get = $this->callMcpTool($token, $slug.'_get', ['id' => $actor->getKey()])
+            ->assertOk()->assertJsonPath('result.isError', false);
+        $one = json_decode($get->json('result.content.0.text'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertArrayHasKey('name', $one['record']);
+        $this->assertArrayNotHasKey('email', $one['record'], 'get 出口同样不得输出被 bypass 字段');
+    }
+
+    public function test_columns_bypass_matches_nested_paths(): void
+    {
+        $options = ResourceToolOptions::fromArray(['columns_bypass' => ['profile.secret', 'meta.internal']]);
+
+        $this->assertTrue($options->columnsBypassHits('profile.secret'), '精确段命中');
+        $this->assertTrue($options->columnsBypassHits('profile.secret.value'), '子路径继承命中');
+        $this->assertFalse($options->columnsBypassHits('profile.bio'), '未命中相邻字段');
+        $this->assertFalse($options->columnsBypassHits('metainternal'), '仅整段相等才算命中');
+    }
+
+    public function test_global_per_page_max_clamps_resource_limit(): void
+    {
+        config(['cmf-agent.resource_tools.per_page_max' => 3]);
+        $options = ResourceToolOptions::fromArray(['per_page' => 100, 'per_page_max' => 50]);
+
+        $this->assertSame(3, $options->perPageMax, '全局 per_page_max 应压过资源级上限');
+        $this->assertSame(3, $options->resolvePerPage(999));
+    }
+
 }

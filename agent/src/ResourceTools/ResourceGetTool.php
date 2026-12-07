@@ -32,17 +32,22 @@ abstract class ResourceGetTool extends ResourceAgentTool
 
     public function schema(JsonSchema $schema): array
     {
-        return ['id' => $schema->integer()->min(1)->required()];
+        // 首版 get/update 仅支持整数主键；字符串主键仅开放 list。
+        $id = $schema->integer()->min(1);
+
+        return ['id' => $id->required()];
     }
 
     protected function execute(Request $request): array
     {
         $actor = $this->requireActor();
 
-        $id = $request->get('id');
+        $id = $this->resolveKeyValue($request->get('id'));
 
-        if (! is_numeric($id)) {
-            throw new ToolRejection('参数 id 必须是正整数。');
+        if ($id === null) {
+            throw new ToolRejection($this->keyIsInteger()
+                ? '参数 id 必须是正整数。'
+                : '参数 id 格式不合法（字符串主键仅限安全白名单形态）。');
         }
 
         // 记录与其并发版本必须在“资源查询连接上的同一条 SQL”里读取：
@@ -58,7 +63,7 @@ abstract class ResourceGetTool extends ResourceAgentTool
             $hasExplicitProjection = $scoped->getQuery()->columns !== null;
             $this->addVersionColumn($scoped, static::$resource::getModel(), $includeVersion);
 
-            $record = $scoped->find((int) $id);
+            $record = $scoped->whereKey($id)->first();
 
             if ($record === null) {
                 throw new ToolRejection('记录不存在或无权访问。');

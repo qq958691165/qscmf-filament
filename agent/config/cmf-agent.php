@@ -81,13 +81,22 @@ return [
     | / view abilities. Off by default: a resource tool is a capability, so a
     | deployment opts in.
     |
-    |  resources      limit generation to these resource classes ([] = all)
-    |  exclude        resource classes to leave out
-    |  name_prefix    prefix for the generated tool names
-    |  per_page_max   clamp for the list tool page size
-    |  columns_bypass columns never shown to the agent (matched by name)
-    |  persist_resources persist the resource<->tool binding so tool names stay
-    |                 valid "forever" rather than only for the current set
+    |  resources      explicit whitelist of resource classes to generate tools
+    |                 for. [] = an explicit empty whitelist (generate nothing);
+    |                 opt in by listing classes. There is no "all" fallback.
+    |  exclude        resource classes to leave out. Checked at generation AND
+    |                 at call time, so an older token cannot reach an excluded
+    |                 resource either.
+    |  (tool names are stable: a readable slug of the resource class plus an
+    |   8-char hash of the resource class; not configurable)
+    |  per_page_max   global clamp for the list tool page size; the effective
+    |                 limit is min(50, per_page_max, resources.<R>.per_page_max)
+    |  columns_bypass field paths (dot-layered) that are NEVER returned or
+    |                 writable, enforced at every data outlet
+    |  persist_resources always on: the resource<->tool name binding is persisted
+    |                 permanently so tool names stay valid "forever". Kept as an
+    |                 explicit true flag; bindings are authorization history and
+    |                 outlive ordinary caches.
     |
     |  Per-resource write policy, declared inside resources.<ResourceClass>:
     |  locked_fields          fields never writable by an Agent write tool
@@ -103,8 +112,6 @@ return [
         'resources' => [],
 
         'exclude' => [],
-
-        'name_prefix' => 'resource',
 
         'per_page_max' => 50,
 

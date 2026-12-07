@@ -33,6 +33,10 @@ abstract class ResourceAgentTool extends CmfAgentTool
 
     public function shouldRegister(): bool
     {
+        if ($this->resourceIsExcluded() || (($this instanceof ResourceGetTool || $this instanceof ResourceUpdateTool) && ! $this->keyIsInteger())) {
+            return false;
+        }
+
         if (! parent::shouldRegister()) {
             return false;
         }
@@ -101,6 +105,11 @@ abstract class ResourceAgentTool extends CmfAgentTool
      */
     protected function requireActor(): Authenticatable
     {
+        // 调用期双重检查：即使令牌早于 exclude 配置下发，也在执行入口拒绝被排除的资源。
+        if ($this->resourceIsExcluded() || (($this instanceof ResourceGetTool || $this instanceof ResourceUpdateTool) && ! $this->keyIsInteger())) {
+            throw new ToolRejection('该资源未对 Agent 开放。');
+        }
+
         $actor = auth()->user();
 
         if (! $actor instanceof Authenticatable) {
@@ -108,6 +117,58 @@ abstract class ResourceAgentTool extends CmfAgentTool
         }
 
         return $actor;
+    }
+
+    /** 该资源是否被 resource_tools.exclude 排除（发现期与调用期共用同一判定）。 */
+    public function resourceIsExcluded(): bool
+    {
+        $exclude = array_map('strval', (array) config('cmf-agent.resource_tools.exclude', []));
+
+        return in_array(static::$resource, $exclude, true);
+    }
+
+    /** 首版只解析整数主键；字符串主键不开放 get/update。 */
+    protected function resolveKeyValue(mixed $id): ?int
+    {
+        return $this->keyIsInteger() ? $this->strictPositiveInt($id) : null;
+    }
+
+    /** 模型主键是否为整数自增（决定主键解析与 schema 类型）。 */
+    protected function keyIsInteger(): bool
+    {
+        try {
+            $model = static::$resource::getEloquentQuery()->getModel();
+        } catch (Throwable) {
+            return false;
+        }
+
+        return (string) $model->getKeyType() === 'int';
+    }
+
+    private function strictPositiveInt(mixed $id): ?int
+    {
+        if (is_int($id)) {
+            return $id > 0 ? $id : null;
+        }
+
+        if (! is_string($id)) {
+            return null;
+        }
+
+        $trim = trim($id);
+
+        if ($trim === '' || ! ctype_digit($trim)) {
+            return null;
+        }
+
+        // 拒绝超出 int 范围的纯数字字符串（否则 (int) 会溢出成另一个整数）。
+        $value = filter_var($trim, FILTER_VALIDATE_INT);
+
+        if ($value === false || $value <= 0) {
+            return null;
+        }
+
+        return $value;
     }
 
     /**
@@ -164,12 +225,18 @@ abstract class ResourceAgentTool extends CmfAgentTool
         $keyName = (string) $record->getKeyName();
         [$keyAllowed, $keyValue] = $this->safeValue($record, $keyName);
         $keyIncluded = $allowedFields === null || isset($allowedFields[strtolower($keyName)]);
-        $row = ($keyAllowed && $keyIncluded) ? [$keyName => $keyValue] : [];
+        $keyBypassed = $this->options()->columnsBypassHits($keyName);
+        $row = ($keyAllowed && $keyIncluded && ! $keyBypassed) ? [$keyName => $keyValue] : [];
 
         foreach ($this->columns() as $attribute => $label) {
             $attribute = (string) $attribute;
 
             if ($attribute === '' || array_key_exists($attribute, $row)) {
+                continue;
+            }
+
+            // 逐路径兜底：即使列清单构建阶段漏配，序列化最终出口也绝不输出 bypass 字段。
+            if ($this->options()->columnsBypassHits($attribute)) {
                 continue;
             }
 

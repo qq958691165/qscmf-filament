@@ -2245,4 +2245,59 @@ final class ResourceWriteToolsTest extends TestCase
             (array) $response->json('result.tools'),
         ));
     }
+
+    public function test_update_schema_marks_business_fields_optional_while_create_keeps_required(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create')->toArray()['inputSchema'];
+        $update = $this->toolByName($slug.'_update')->toArray()['inputSchema'];
+
+        // create：业务必填字段仍留在 schema.required。
+        $this->assertContains('title', $create['required'] ?? [], 'create 的业务必填项应保留 required');
+
+        // update：部分更新，业务字段不得出现在 schema.required（未提交的必填项不应被强制）。
+        $business = ['slug', 'title', 'body', 'quantity', 'is_active', 'status', 'secret', 'sku'];
+        foreach ($business as $field) {
+            if (! array_key_exists($field, $update['properties'] ?? [])) {
+                continue;
+            }
+            $this->assertNotContains($field, $update['required'] ?? [], "update 业务字段不得 required：{$field}");
+        }
+    }
+
+
+    public function test_guarded_empty_fillable_never_exposes_explicit_write_fields(): void
+    {
+        WritableItem::$emptyFillable = true;
+        config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields' => ['title']]);
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        try {
+            foreach ([['*'], ['title']] as $guarded) {
+                WritableItem::$guardedOverride = $guarded;
+                ResourceToolRegistry::flush();
+                $props = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'] ?? [];
+                $this->assertArrayNotHasKey('title', (array) $props);
+            }
+        } finally {
+            WritableItem::$emptyFillable = false;
+            WritableItem::$guardedOverride = null;
+            ResourceToolRegistry::flush();
+        }
+    }
+
+    public function test_string_keys_keep_list_but_never_generate_get_or_update(): void
+    {
+        WritableItem::$stringKey = true;
+        ResourceToolRegistry::flush();
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        try {
+            $names = array_map(fn ($class) => (new $class)->name(), $this->generatedClasses());
+            $this->assertContains($slug.'_list', $names);
+            $this->assertNotContains($slug.'_get', $names);
+            $this->assertNotContains($slug.'_update', $names);
+        } finally {
+            WritableItem::$stringKey = false;
+            ResourceToolRegistry::flush();
+        }
+    }
 }

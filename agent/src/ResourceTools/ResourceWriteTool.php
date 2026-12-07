@@ -54,7 +54,8 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         }
 
         if ($this->operation() === 'update') {
-            $properties = ['id' => $schema->integer()->min(1)->required()] + $properties;
+            $idType = $schema->integer()->min(1);
+            $properties = ['id' => $idType->required()] + $properties;
             $properties['expected_updated_at'] = $schema->string()
                 ->nullable()
                 ->title('期望的最后更新时间（ISO8601，可选真实时间强校验）');
@@ -182,10 +183,12 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             throw new ToolRejection('无权修改该资源。');
         }
 
-        $id = $this->strictId($request->get('id'));
+        $id = $this->resolveKeyValue($request->get('id'));
 
         if ($id === null) {
-            throw new ToolRejection('参数 id 必须是正整数。');
+            throw new ToolRejection($this->keyIsInteger()
+                ? '参数 id 必须是正整数。'
+                : '参数 id 格式不合法（字符串主键仅限安全白名单形态）。');
         }
 
         // 并发条件只接受 null 或合法 ISO 8601 字符串；数组/数字等一律拒绝，绝不退化成“无并发条件”。
@@ -401,7 +404,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
                 continue;
             }
 
-            if (in_array($key, $allNames, true) || str_ends_with($key, '_id') || $this->options()->isSensitiveSegment($key, $instance)) {
+            if (in_array($key, $allNames, true) || str_ends_with($key, '_id') || $this->options()->columnsBypassHits($key) || $this->options()->isSensitiveSegment($key, $instance)) {
                 throw new ToolRejection("字段 [{$key}] 需在后台表单中修改。");
             }
 
@@ -603,6 +606,11 @@ abstract class ResourceWriteTool extends ResourceAgentTool
                 continue;
             }
 
+            // columns_bypass 字段永不可写（即便通过 write_fields_include 放宽了可见列门槛）。
+            if ($this->options()->columnsBypassHits($name)) {
+                continue;
+            }
+
             // locked 字段不进可写集合：schema 不暴露、载荷按只读拒绝，读取侧完全不受影响。
             if ($this->options()->isLockedField($name, $this->operation())) {
                 continue;
@@ -628,9 +636,10 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             // 字段交集（fail-closed）：
             //  - 必须命中 getFillable()；getFillable() 为空时默认零可写字段，
             //    绝不退回 isFillable()（$guarded=[] 时 isFillable 对任意字段为真，会放大可写面）。
-            //  - 唯一例外：显式提供 write_fields 白名单时，getFillable() 为空也允许白名单内字段可写。
+            //  - 唯一例外：模型明确 unguarded、字段可 fill，且显式 write_fields 点名。
             if ($fillable === []) {
-                if ($writeFields === [] || ! in_array($name, $writeFields, true)) {
+                if ($instance->getGuarded() !== [] || ! $instance->isFillable($name)
+                    || $writeFields === [] || ! in_array($name, $writeFields, true)) {
                     continue;
                 }
             } else {
@@ -715,7 +724,9 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             default => $schema->string(),
         };
 
-        if ($field['required']) {
+        // create：业务必填项在 schema 上标 required；update：部分更新，业务字段一律 optional
+        // （提交时仍按 required 规则校验，未提交的必填项不强制）。
+        if ($this->operation() === 'create' && $field['required']) {
             $type->required();
         } else {
             $type->nullable();
@@ -748,35 +759,6 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         // 资源可经 getEloquentQuery() 使用命名连接，写入与后续 get/list 读必须同连接（同库），
         // 否则 verifyAndBump 会落到默认连接、与读不一致。
         return static::$resource::getEloquentQuery()->getModel()->newInstance();
-    }
-
-    /**
-     * 严格主键解析：只接受正整数（int 或纯数字字符串），否则返回 null。
-     */
-    private function strictId(mixed $id): ?int
-    {
-        if (is_int($id)) {
-            return $id > 0 ? $id : null;
-        }
-
-        if (! is_string($id)) {
-            return null;
-        }
-
-        $trim = trim($id);
-
-        if ($trim === '' || ! ctype_digit($trim)) {
-            return null;
-        }
-
-        // 拒绝超出 int 范围的纯数字字符串（否则 (int) 会溢出成另一个整数）。
-        $value = filter_var($trim, FILTER_VALIDATE_INT);
-
-        if ($value === false || $value <= 0) {
-            return null;
-        }
-
-        return $value;
     }
 
     /**
@@ -925,7 +907,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
      */
     private function previewUpdate(array $arguments): array
     {
-        $id = $this->strictId($arguments['id'] ?? null);
+        $id = $this->resolveKeyValue($arguments['id'] ?? null);
 
         if ($id === null) {
             return [];

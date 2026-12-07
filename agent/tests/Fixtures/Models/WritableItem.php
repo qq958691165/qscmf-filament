@@ -21,6 +21,14 @@ class WritableItem extends Model
     /** 测试开关：为 true 时 getFillable()/getGuarded() 均返回空数组（模拟空白名单 + $guarded=[] 的宽松模型）。 */
     public static bool $emptyFillable = false;
 
+    public static ?array $guardedOverride = null;
+    public static bool $stringKey = false;
+
+    public function getKeyType()
+    {
+        return static::$stringKey ? "string" : parent::getKeyType();
+    }
+
     protected $fillable = [
         'slug',
         'title',
@@ -77,6 +85,9 @@ class WritableItem extends Model
      */
     public function getGuarded(): array
     {
+        if (static::$guardedOverride !== null) {
+            return static::$guardedOverride;
+        }
         if (static::$emptyFillable) {
             return [];
         }

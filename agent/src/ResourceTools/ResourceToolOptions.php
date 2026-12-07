@@ -47,6 +47,7 @@ final class ResourceToolOptions
         public readonly array $tools,
         public readonly array $explicitColumns,
         public readonly array $allowedFilters,
+        public readonly array $columnsBypass,
         public readonly int $perPage,
         public readonly int $perPageMax,
         public readonly array $writeFields,
@@ -70,14 +71,13 @@ final class ResourceToolOptions
             $allowed[] = 'update';
         }
 
+        // 仅当 tools 键缺省时默认 list,get；显式 tools=[] 表示该资源不生成任何工具（绝不回落）。
+        $rawTools = array_key_exists('tools', $config) ? (array) $config['tools'] : ['list', 'get'];
+
         $tools = array_values(array_filter(
-            array_map('strval', (array) ($config['tools'] ?? ['list', 'get'])),
+            array_map('strval', $rawTools),
             static fn (string $tool): bool => in_array($tool, $allowed, true),
         ));
-
-        if ($tools === []) {
-            $tools = ['list', 'get'];
-        }
 
         $explicitColumns = [];
 
@@ -92,8 +92,10 @@ final class ResourceToolOptions
             static fn (string $field): bool => $field !== '',
         ));
 
+        // 分页上限取 min(硬上限 50, 全局 per_page_max, 资源级 per_page_max)。
+        $globalMax = (int) config('cmf-agent.resource_tools.per_page_max', self::HARD_PER_PAGE_MAX);
         $configuredMax = (int) ($config['per_page_max'] ?? self::HARD_PER_PAGE_MAX);
-        $perPageMax = self::clampPerPage($configuredMax);
+        $perPageMax = self::clampPerPage(min($configuredMax, $globalMax));
 
         $configuredPerPage = (int) ($config['per_page'] ?? self::DEFAULT_PER_PAGE);
         $perPage = min(self::clampPerPage($configuredPerPage), $perPageMax);
@@ -128,6 +130,13 @@ final class ResourceToolOptions
             }
         }
 
+        // columns_bypass：按点号分层的字段路径，任何一段命中即永不输出、永不可写（每个出口都校验）。
+        // 全局 resource_tools.columns_bypass 与资源级 columns_bypass 合并生效（全局承诺对每个资源都成立）。
+        $columnsBypass = array_values(array_unique(array_merge(
+            self::stringList(config('cmf-agent.resource_tools.columns_bypass', [])),
+            self::stringList($config['columns_bypass'] ?? []),
+        )));
+
         // 同一字段既被 locked 又被显式 include/白名单点名时 locked 永远优先；只记 warning，不抛错。
         $conflicts = array_unique(array_merge(
             array_intersect($lockedFields, $writeFieldsInclude),
@@ -142,6 +151,7 @@ final class ResourceToolOptions
             $tools,
             $explicitColumns,
             $allowedFilters,
+            $columnsBypass,
             $perPage,
             $perPageMax,
             $writeFields,
@@ -529,6 +539,10 @@ final class ResourceToolOptions
             $segments = explode('.', $attribute);
             $rootSegment = (string) $segments[0];
 
+            if ($this->columnsBypassHits($attribute)) {
+                continue;
+            }
+
             if (! $strict && in_array($rootSegment, self::DEFAULT_DENYLIST, true)) {
                 continue;
             }
@@ -606,6 +620,51 @@ final class ResourceToolOptions
         }
 
         return null;
+    }
+
+    /**
+     * columns_bypass 命中判定：配置按点号分层，字段路径中任意连续一段与之相等即命中。
+     * 大小写不敏感；用于 list/get 的列输出、serialize 最终响应以及写工具的可写集合/载荷。
+     */
+    public function columnsBypassHits(string $path): bool
+    {
+        if ($this->columnsBypass === []) {
+            return false;
+        }
+
+        $segments = array_values(array_filter(array_map('strtolower', explode('.', $path)), static fn (string $s): bool => $s !== ''));
+
+        if ($segments === []) {
+            return false;
+        }
+
+        foreach ($this->columnsBypass as $bypass) {
+            $needle = array_values(array_filter(array_map('strtolower', explode('.', (string) $bypass)), static fn (string $s): bool => $s !== ''));
+            $n = count($needle);
+
+            if ($n === 0) {
+                continue;
+            }
+
+            $m = count($segments);
+
+            for ($i = 0; $i + $n <= $m; $i++) {
+                $match = true;
+
+                for ($j = 0; $j < $n; $j++) {
+                    if ($segments[$i + $j] !== $needle[$j]) {
+                        $match = false;
+                        break;
+                    }
+                }
+
+                if ($match) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**

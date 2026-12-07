@@ -954,4 +954,32 @@ final class ResourceToolsHardeningTest extends TestCase
             (array) $response->json('result.tools'),
         ));
     }
+
+    // ---------------------------------------------------------------------
+    // 第六轮：exclude 发现/调用双查 + 显式 tools=[] 不回退
+    // ---------------------------------------------------------------------
+
+    public function test_excluded_resource_is_skipped_and_call_time_guarded(): void
+    {
+        $this->setResources([PageHiddenColumnTestResource::class => ['tools' => ['list', 'get']]]);
+        $tools = (new ResourceToolRegistry)->toolClasses();
+        $this->assertNotSame([], $tools, '未排除时应生成工具');
+        $toolClass = $tools[0];
+
+        // 发现期：配置 exclude 后不再为该资源生成任何工具。
+        config(['cmf-agent.resource_tools.exclude' => [PageHiddenColumnTestResource::class]]);
+        ResourceToolRegistry::flush();
+        $this->assertSame([], (new ResourceToolRegistry)->toolClasses(), 'exclude 命中的资源不得生成工具');
+
+        // 调用期：残留的旧工具实例也必须在入口拒绝（resourceIsExcluded 双查）。
+        $this->assertTrue(app($toolClass)->resourceIsExcluded(), '调用期必须识别被排除资源');
+    }
+
+    public function test_explicit_empty_tools_generates_nothing_for_that_resource(): void
+    {
+        $this->setResources([PageHiddenColumnTestResource::class => ['tools' => []]]);
+
+        $this->assertSame([], (new ResourceToolRegistry)->toolClasses(), '显式 tools=[] 不得回退为默认 list,get');
+    }
+
 }

@@ -142,6 +142,9 @@ final class ResourceToolRegistry
             return [];
         }
 
+        // 排除项：发现期即跳过，绝不为被排除资源生成工具名（也不会占用绑定）。
+        $exclude = array_map('strval', (array) ($config['exclude'] ?? []));
+
         // 第七轮（阻断2 收尾，安全）：工具名前缀 = 可读 slug + 由资源类派生的稳定 8 位哈希，
         // 只取决于资源类本身，因此工具名不随白名单顺序/增删而重分配。
         // 一旦两个不同的资源类得到相同前缀（8 位哈希碰撞），绝不按白名单顺序改写/追加编号——
@@ -173,6 +176,12 @@ final class ResourceToolRegistry
         $classes = [];
 
         foreach ($whitelist as $resourceClass => $resourceConfig) {
+            if (in_array($resourceClass, $exclude, true)) {
+                Log::info('CMF 资源工具：资源被 exclude 排除，已跳过生成。', ['resource' => $resourceClass]);
+
+                continue;
+            }
+
             if (! $this->isValidResourceClass($resourceClass)) {
                 Log::warning('已跳过无效的 CMF 资源工具配置。', [
                     'resource' => is_string($resourceClass) ? $resourceClass : get_debug_type($resourceClass),
@@ -198,6 +207,12 @@ final class ResourceToolRegistry
             self::$optionsCache[$resourceClass] = $options;
 
             foreach ($options->tools as $kind) {
+                if (in_array($kind, ['get', 'update'], true)
+                    && (string) $resourceClass::getEloquentQuery()->getModel()->getKeyType() !== 'int') {
+                    Log::warning('CMF 资源工具：非整数主键不支持 get/update。', ['resource' => $resourceClass, 'kind' => $kind]);
+                    continue;
+                }
+
                 if (! $this->supportsResourceKind($kind)) {
                     Log::warning('CMF 资源工具：写工具未启用，已跳过生成。', [
                         'resource' => $resourceClass,

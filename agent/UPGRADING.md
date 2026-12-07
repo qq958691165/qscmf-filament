@@ -42,3 +42,13 @@
 常规安装与接入见 [README](README.md)。
 
 租户路径说明：当 MCP 路径含 `{tenant}` 时，两处说明页均不提供 URL、命令或提示词，也不引导用户去面板取地址。请联系管理员核实该部署的工作区 MCP 支持并获取已验证的配置；不得自行猜测标识。本轮仅修正提示，不扩展租户授权或 MCP 能力。
+
+## 安全返修边界（review 6221147162）
+
+- OAuth PAT 完成批量、静默或单条删除后，其 refresh 不再续发；身份错配也撤销整链。正常轮换走内部无事件消费路径，外部撤销走 chain → OAuth 行 → PAT。绕过服务的任意 SQL 与 refresh 并发竞争不在应用层串行化保证内，生产入口应统一走链撤销服务。
+- 物理清理过期 access PAT 会终止关联 refresh，即使 refresh 自身尚未到期。运维清理任务必须按这一撤销语义安排，不能把 access 到期等同于必须立即物理删除。
+- columns_bypass 同时限制生成工具的读取与写入；裸字段匹配各层同名段，路径匹配自身及后代，不支持通配。全局与逐资源名单叠加，不能覆盖 hidden 或硬禁名单。
+- resources=[] 保持不开放；tools=[] 保持不生成。exclude 在发现与调用两层拒绝。分页上限取硬上限 50、全局及资源限制最小值；名称和持久绑定仍强制稳定。
+- update 业务字段均可省略，但已提交必填字段仍不得为空。空 fillable 仅在明确 guarded=[]、候选可 fill 且 write_fields 显式点名时放行。
+- 首版仅为整数主键生成 get/update；字符串或 UUID 主键保留 list，不自动提供 get/update。is_first_party 缺省 false，仅严格布尔 true 显示第一方身份，不代表第三方安全认证。
+- 本批不改变 read/write 产品语义，不实施强制快照或跨连接版本表 DDL。SQLite 功能回归不能证明 MySQL/PostgreSQL 真并发、生产升级或性能预算通过。
