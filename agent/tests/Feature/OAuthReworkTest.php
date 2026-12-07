@@ -502,4 +502,91 @@ final class OAuthReworkTest extends TestCase
             'abilities' => ['manage_agent_tokens'],
         ]);
     }
+
+    // ---- 第六轮：loopback 开关统一 + is_first_party 严格 true ----
+
+    public function test_loopback_switch_off_rejects_http_loopback_redirects(): void
+    {
+        $this->actingAs($this->actor(), 'web');
+        $client = $this->registerClient(['redirect_uris' => ['http://127.0.0.1:8000/cb']]);
+        [, $challenge] = $this->pkce();
+
+        config(['cmf-agent.oauth.allowed_loopback_redirects' => false]);
+
+        // 关闭后：新注册的 http 回环也被拒绝。
+        $this->postJson('/oauth/register', [
+            'client_name' => 'LB',
+            'redirect_uris' => ['http://127.0.0.1:8000/cb'],
+            'token_endpoint_auth_method' => 'none',
+        ])->assertStatus(400);
+
+        // 关闭后：已注册回环 URI 的“忽略端口”放行也不再生效。
+        $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => 'http://127.0.0.1:9999/cb',
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => 'read',
+        ]))->assertStatus(400);
+    }
+
+    public function test_configured_client_first_party_requires_explicit_true(): void
+    {
+        config(['cmf-agent.oauth.clients' => [
+            'fp' => [
+                'name' => 'FP',
+                'redirect_uris' => ['https://a.test/cb'],
+                'grant_types' => ['authorization_code'],
+                'token_endpoint_auth_method' => 'none',
+                'is_first_party' => true,
+            ],
+            'np' => [
+                'name' => 'NP',
+                'redirect_uris' => ['https://b.test/cb'],
+                'grant_types' => ['authorization_code'],
+                'token_endpoint_auth_method' => 'none',
+            ],
+            'str' => [
+                'name' => 'STR',
+                'redirect_uris' => ['https://c.test/cb'],
+                'grant_types' => ['authorization_code'],
+                'token_endpoint_auth_method' => 'none',
+                'is_first_party' => 'true',
+            ],
+        ]]);
+
+        $registry = app(\Quansitech\Cmf\Agent\OAuth\OAuthClientRegistry::class);
+
+        $this->assertTrue($registry->find('fp')?->is_first_party, '显式 true 才算首方');
+        $this->assertFalse($registry->find('np')?->is_first_party, '缺省不得被视为首方');
+        $this->assertFalse($registry->find('str')?->is_first_party, '字符串 "true" 不得被宽松转换为首方');
+    }
+
+
+    public function test_completed_batch_and_quiet_pat_deletions_cannot_refresh(): void
+    {
+        $this->actingAs($this->actor(), 'web');
+        foreach (['batch', 'quiet', 'single', 'mismatch'] as $mode) {
+            $client = $this->registerClient();
+            [$verifier, $challenge] = $this->pkce();
+            $code = $this->approve($client, $challenge, 'read offline_access');
+            $first = $this->exchange($client, $code, $verifier)->assertOk();
+            $id = (int) explode('|', (string) $first->json('access_token'))[0];
+            $chain = DB::table('cmf_agent_oauth_tokens')->where('access_token_id', $id)->value('chain_id');
+            $pat = \Laravel\Sanctum\PersonalAccessToken::findOrFail($id);
+            if ($mode === 'batch') {
+                \Laravel\Sanctum\PersonalAccessToken::whereKey($id)->delete();
+            } elseif ($mode === 'quiet') {
+                $pat->deleteQuietly();
+            } elseif ($mode === 'single') {
+                $pat->delete();
+            } else {
+                DB::table('personal_access_tokens')->where('id', $id)->update(['tokenable_id' => 999999]);
+            }
+            $this->refresh($client, (string) $first->json('refresh_token'))
+                ->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
+            $this->assertNotNull(DB::table('cmf_agent_oauth_chains')->where('chain_id', $chain)->value('revoked_at'), $mode);
+        }
+    }
 }

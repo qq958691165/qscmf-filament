@@ -30,7 +30,6 @@ use PDOException;
 use Quansitech\Cmf\Agent\Http\AuthorizeMcpAccess;
 use Quansitech\Cmf\Agent\OAuth\ClientCredentials;
 use Quansitech\Cmf\Agent\OAuth\Http\Middleware\AdvertiseOAuthChallenge;
-use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\Support\DefaultSpendingLimits;
 use Quansitech\Cmf\Agent\Support\ProtectServerTools;
 use Quansitech\Cmf\Agent\Support\SafeAgentToolLog;
@@ -116,20 +115,35 @@ final class CmfAgentServiceProvider extends ServiceProvider
             }
         });
 
-        // Revoking the underlying Sanctum token (from the agent access page, or by
-        // deleting the token directly) must also mark the OAuth grant it backs as
-        // revoked, so the refresh chain cannot resurrect it. We listen on `deleting`
-        // because at that point access_token_id is still set (an ON DELETE SET NULL
-        // fires only afterwards, and would leave the lookup empty). Wrapped so a host
-        // that has not migrated the OAuth tables can still delete its tokens.
+        // A backing Sanctum token being deleted directly (agent access page, manual
+        // or programmatic single delete) must end the OAuth grant it backs, so the
+        // refresh chain cannot resurrect it. We listen on `deleting` because at that
+        // point access_token_id is still set.
+        //
+        // The revoker is chain-aware and takes the same locks as refresh/replay. A
+        // mass/quiet delete bypasses model events, so refresh() independently verifies
+        // the backing PAT still exists — that covers the batch case this listener
+        // cannot observe.
+        //
+        // Only a host that never installed the OAuth tables is tolerated (tokens must
+        // still be deletable there). Every other failure — connection, permissions, a
+        // broken linkage write — is logged and rethrown so the delete aborts instead
+        // of silently leaving a live refresh chain behind a removed access token.
         PersonalAccessToken::deleting(static function (PersonalAccessToken $token): void {
             try {
-                OAuthToken::query()
-                    ->where('access_token_id', $token->getKey())
-                    ->whereNull('revoked_at')
-                    ->update(['revoked_at' => now()]);
-            } catch (Throwable) {
-                // OAuth tables absent on this host: leave the token deletion untouched.
+                app(\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class)->revokeChainForDeletedPat($token);
+            } catch (\Illuminate\Database\QueryException $exception) {
+                if (self::oauthSchemaMissing($exception)) {
+                    return;
+                }
+
+                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败，已中止删除。', ['exception_type' => $exception::class]);
+
+                throw $exception;
+            } catch (Throwable $exception) {
+                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败，已中止删除。', ['exception_type' => $exception::class]);
+
+                throw $exception;
             }
         });
 
@@ -255,6 +269,37 @@ final class CmfAgentServiceProvider extends ServiceProvider
         // Same resolution the authenticator uses (Basic first), so a client cannot
         // authenticate as one id while being rate limited under a different one.
         return $request->ip().'|'.ClientCredentials::from($request)['id'];
+    }
+
+    /**
+     * True only when the OAuth tables this listener touches are genuinely absent, so
+     * a host that never installed the package can still delete its tokens. Any other
+     * database failure (connection, permissions, broken write) must propagate.
+     */
+    private static function oauthSchemaMissing(\Illuminate\Database\QueryException $exception): bool
+    {
+        if ((bool) config('cmf-agent.oauth.enabled', false)) {
+            return false;
+        }
+
+        $message = strtolower($exception->getMessage());
+
+        foreach (['cmf_agent_oauth_tokens', 'cmf_agent_oauth_chains'] as $table) {
+            if (str_contains($message, $table) && (
+                str_contains($message, "doesn't exist")
+                || str_contains($message, 'no such table')
+                || str_contains($message, 'unknown table')
+                || str_contains($message, 'base table or view not found')
+                || str_contains($message, 'undefined table')
+            )) {
+                return true;
+            }
+        }
+
+        $state = (string) ($exception->errorInfo[0] ?? $exception->getCode());
+
+        // MySQL 42S02 (unknown table) / PostgreSQL 42P01 (undefined_table).
+        return in_array($state, ['42S02', '42P01'], true);
     }
 
     private static function reportAgentDatabaseFailure(Throwable $exception): ?bool

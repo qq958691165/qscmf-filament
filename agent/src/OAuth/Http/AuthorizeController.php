@@ -100,7 +100,7 @@ final class AuthorizeController
         return response()->view('cmf-agent::oauth.consent', [
             'action' => url(trim((string) config('cmf-agent.oauth.path', 'oauth'), '/').'/authorize'),
             'clientName' => $client->name,
-            'isFirstParty' => (bool) $client->is_first_party,
+            'isFirstParty' => $client->is_first_party === true,
             'redirectHost' => $this->host($redirectUri),
             'scopes' => $scopes,
             'wantsWrite' => in_array('write', $scopes, true),

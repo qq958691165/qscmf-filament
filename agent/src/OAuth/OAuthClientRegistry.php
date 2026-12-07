@@ -149,7 +149,7 @@ final class OAuthClientRegistry
 
         // Only a public client using a loopback redirect may ignore the port,
         // per RFC 8252 §7.3. Everything else must match exactly.
-        if (! $client->isPublic() || ! (bool) config('cmf-agent.oauth.allowed_loopback_redirects', true)) {
+        if (! $client->isPublic() || ! $this->loopbackAllowed()) {
             return false;
         }
 
@@ -210,7 +210,7 @@ final class OAuthClientRegistry
             return $uri;
         }
 
-        if ($scheme === 'http' && $this->isLoopbackHost($host)) {
+        if ($scheme === 'http' && $this->isLoopbackHost($host) && $this->loopbackAllowed()) {
             return $uri;
         }
 
@@ -247,7 +247,7 @@ final class OAuthClientRegistry
             'redirect_uris' => $redirectUris,
             'grant_types' => array_values((array) ($meta['grant_types'] ?? ['authorization_code', 'refresh_token'])),
             'token_endpoint_auth_method' => (string) ($meta['token_endpoint_auth_method'] ?? 'client_secret_basic'),
-            'is_first_party' => true,
+            'is_first_party' => ($meta['is_first_party'] ?? false) === true,
             'tenant_slug' => $meta['tenant_slug'] ?? null,
         ]);
 
@@ -289,9 +289,17 @@ final class OAuthClientRegistry
         return (bool) preg_match('/^(\[[0-9a-f:]+\]|[a-z0-9.\-]+)$/i', $host);
     }
 
+    /** 统一读取 HTTP loopback 重定向开关（DCR/静态/存量/授权请求共用；关闭即全部拒绝 http 回环）。 */
+    private function loopbackAllowed(): bool
+    {
+        return (bool) config('cmf-agent.oauth.allowed_loopback_redirects', true);
+    }
+
     private function isLoopback(string $uri): bool
     {
-        return $this->isLoopbackHost($this->host($uri)) && strtolower($this->scheme($uri)) === 'http';
+        return $this->loopbackAllowed()
+            && $this->isLoopbackHost($this->host($uri))
+            && strtolower($this->scheme($uri)) === 'http';
     }
 
     private function isLoopbackHost(string $host): bool

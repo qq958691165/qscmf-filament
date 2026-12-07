@@ -39,6 +39,17 @@ final class OAuthIssuer
     /** @var list<string> */
     public const SCOPES = ['read', 'write', 'offline_access', 'tools'];
 
+    public function __construct(private readonly ?AuthorizationRevoker $revoker = null) {}
+
+    /**
+     * Resolve the chain revoker (constructor injection in production; container
+     * lookup when this class is instantiated without one, e.g. by some tests).
+     */
+    private function revoker(): AuthorizationRevoker
+    {
+        return $this->revoker ?? app(AuthorizationRevoker::class);
+    }
+
     /**
      * @param  array<int, string>  $scopes
      * @param  array<int, string>  $tools
@@ -173,11 +184,19 @@ final class OAuthIssuer
                     throw new OAuthException('invalid_grant', 'Refresh token was issued to another client.');
                 }
 
-                if (! $this->lockChain($probe->chain_id)) {
+                $chain = $this->lockChain($probe->chain_id);
+
+                if ($chain === null) {
                     // A token carrying a chain id with no chain row cannot be locked, so a
                     // rotation could not be serialised against revocation. Refuse rather
                     // than silently rotating outside the lock.
                     throw new OAuthException('invalid_grant', 'Refresh token is not bound to an authorization chain.');
+                }
+
+                // A revoked chain has already been ended (external RFC 7009 revoke, replay
+                // detection, or a backing PAT that disappeared). Never rotate a dead grant.
+                if ($chain->isRevoked()) {
+                    throw new RefreshInvalidGrant((string) $probe->chain_id, false);
                 }
 
                 // Re-read the token now that the chain is locked, so a concurrent rotation
@@ -206,19 +225,41 @@ final class OAuthIssuer
                     throw new OAuthException('invalid_grant', 'Refresh token has no user.');
                 }
 
+                // The access PAT backing this refresh row must still exist and belong to the
+                // same principal. A completed mass/quiet delete of personal_access_tokens
+                // never fires the Sanctum "deleting" event, so without this check a deleted
+                // access token would still rotate into a fresh, working grant.
+                if (! $this->backingPatIsValid($row)) {
+                    throw new RefreshInvalidGrant((string) $row->chain_id, true);
+                }
+
                 $scopes = (array) $row->scopes;
                 $tools = (array) $row->tools;
                 $abilities = (array) $row->abilities;
 
                 // Rotate: revoke the previous access token and mark the row consumed.
-                $this->revokeAccessTokenId($row->access_token_id);
+                $this->revoker()->revokeAccessTokenId($row->access_token_id);
                 $row->forceFill(['revoked_at' => now()])->save();
 
                 return $this->issueTokenFor($user, $clientId, $clientName, $scopes, $tools, $abilities, (string) $row->chain_id);
             }, 3);
+        } catch (RefreshInvalidGrant $invalid) {
+            // Ending the chain happens in its own committed transaction AFTER this read
+            // transaction has unwound — never "update then throw", which would roll the
+            // revocation back. A still-valid chain is left alone (revokeChain=false).
+            if ($invalid->revokeChain) {
+                $this->revoker()->revokeChain($invalid->chainId);
+            }
+
+            $this->log('reuse_detected', $clientId, null, [
+                'reason' => 'refresh_token_unusable',
+                'revoked' => $invalid->revokeChain ? 'yes' : 'no',
+            ]);
+
+            throw new OAuthException('invalid_grant', 'Refresh token is no longer valid.');
         } catch (RefreshReuse $reuse) {
             // Committed outside the rolled-back transaction.
-            $this->revokeChain($reuse->chainId);
+            $this->revoker()->revokeChain($reuse->chainId);
             $this->log('reuse_detected', $clientId, null, ['reason' => 'refresh_token_reuse']);
 
             throw new OAuthException('invalid_grant', 'Refresh token has already been used.');
@@ -229,6 +270,34 @@ final class OAuthIssuer
 
             throw new OAuthException('temporarily_unavailable', 'The authorization server is busy; please retry.', 503);
         }
+    }
+
+    /**
+     * Whether the access personal access token backing this refresh row still exists
+     * and belongs to the same principal that owns the OAuth row.
+     */
+    private function backingPatIsValid(OAuthToken $row): bool
+    {
+        $accessTokenId = $row->access_token_id;
+
+        if ($accessTokenId === null) {
+            return false;
+        }
+
+        $pat = PersonalAccessToken::find($accessTokenId);
+
+        if (! $pat instanceof PersonalAccessToken) {
+            return false;
+        }
+
+        $owner = $pat->tokenable;
+
+        if (! $owner instanceof Model) {
+            return false;
+        }
+
+        return (string) $owner->getMorphClass() === (string) $row->user_type
+            && (string) $owner->getKey() === (string) $row->user_id;
     }
 
     /**
@@ -273,47 +342,13 @@ final class OAuthIssuer
 
     public function revokeAccessTokenId(?int $accessTokenId): void
     {
-        if ($accessTokenId === null) {
-            return;
-        }
-
-        $pat = PersonalAccessToken::find($accessTokenId);
-
-        if ($pat instanceof PersonalAccessToken) {
-            $pat->delete();
-        }
-
-        OAuthToken::query()
-            ->where('access_token_id', $accessTokenId)
-            ->whereNull('revoked_at')
-            ->update(['revoked_at' => now()]);
+        $this->revoker()->revokeAccessTokenId($accessTokenId);
     }
 
     /** Revoke every token issued under one authorization chain (all rotations). */
     public function revokeChain(?string $chainId): void
     {
-        if ($chainId === null || $chainId === '') {
-            return;
-        }
-
-        DB::transaction(function () use ($chainId): void {
-            // Same first lock as refresh/replay, so a revocation and a rotation on the
-            // same chain queue behind each other rather than deadlocking.
-            $this->lockChain($chainId);
-
-            OAuthChain::query()->where('chain_id', $chainId)->update(['revoked_at' => now()]);
-
-            $rows = OAuthToken::query()->where('chain_id', $chainId)->lockForUpdate()->get();
-
-            foreach ($rows as $row) {
-                if (! $row instanceof OAuthToken) {
-                    continue;
-                }
-
-                $this->revokeAccessTokenId($row->access_token_id);
-                $row->forceFill(['revoked_at' => now()])->save();
-            }
-        }, 3);
+        $this->revoker()->revokeChain($chainId);
     }
 
     /**
@@ -377,16 +412,17 @@ final class OAuthIssuer
     /**
      * Take the stable per-authorization lock. Every mutation on a chain starts here
      * (refresh, replay and revocation), which is what keeps their lock order
-     * identical. Returns whether the chain row actually exists; a caller that must
-     * not proceed without a locked chain (refresh) refuses when it is missing.
+     * identical. Returns the locked chain row, or null when it does not exist; a
+     * caller that must not proceed without a locked chain (refresh) refuses when
+     * it is missing.
      */
-    private function lockChain(?string $chainId): bool
+    private function lockChain(?string $chainId): ?OAuthChain
     {
         if ($chainId === null || $chainId === '') {
-            return false;
+            return null;
         }
 
-        return OAuthChain::query()->where('chain_id', $chainId)->lockForUpdate()->first() !== null;
+        return OAuthChain::query()->where('chain_id', $chainId)->lockForUpdate()->first();
     }
 
     /**
@@ -482,5 +518,21 @@ final class RefreshReuse extends RuntimeException
     public function __construct(public readonly string $chainId)
     {
         parent::__construct('Refresh token reused.');
+    }
+}
+
+/**
+ * @internal carries the chain of a refresh attempt that must not rotate.
+ * $revokeChain is true when the chain should be ended (a backing PAT vanished or
+ * no longer belongs to the same principal); false when the chain is already dead
+ * and only the refusal is needed.
+ */
+final class RefreshInvalidGrant extends RuntimeException
+{
+    public function __construct(
+        public readonly string $chainId,
+        public readonly bool $revokeChain,
+    ) {
+        parent::__construct('Refresh grant is no longer valid.');
     }
 }
