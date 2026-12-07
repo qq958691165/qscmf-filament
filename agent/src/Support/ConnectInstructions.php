@@ -27,7 +27,7 @@ final class ConnectInstructions
         return (bool) config('cmf-agent.oauth.enabled', false) && AgentPlugin::tokenPageEnabled();
     }
 
-    /** MCP 路径是否按工作区区分（公开页无法替访客选工作区，只能让他们登录后台取）。 */
+    /** MCP 路径是否按工作区区分（当前不承诺租户 MCP 可用性，两页均隐藏地址并提示管理员核实）。 */
     public static function tenantScoped(): bool
     {
         return str_contains(self::path(), '{tenant}');

@@ -326,3 +326,5 @@ php artisan route:list --path=mcp -v
 ```
 
 默认配置下列表里没有 `POST mcp`。启用 `enable_packstub_mcp` 且 Packstub 的 `AGENT_MCP_ENABLED` 开关也开启时，应看到 `POST mcp` 和 `AuthorizeMcpAccess` 中间件。
+
+租户路径说明：当 MCP 路径含 `{tenant}` 时，两处说明页均不提供 URL、命令或提示词，也不引导用户去面板取地址。请联系管理员核实该部署的工作区 MCP 支持并获取已验证的配置；不得自行猜测标识。本轮仅修正提示，不扩展租户授权或 MCP 能力。

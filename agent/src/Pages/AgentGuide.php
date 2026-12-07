@@ -19,6 +19,7 @@ use Quansitech\Cmf\Agent\Support\ConnectInstructions;
  *
  * 面板页仍走面板的登录与导航中间件，公开页仍匿名可访问；两边都不含账户数据或工具清单，
  * 因此内容一致不会放宽权限，也不会把当前用户的能力泄露给转发链接的访客。
+ * 租户路径仅显示部署限制，不承诺登录面板即可取得可用地址。
  */
 class AgentGuide extends Page
 {

@@ -42,8 +42,8 @@
         </section>
     @elseif ($tenantScoped)
         <section class="card notice">
-            <h2>{{ __('Connect from inside the panel') }}</h2>
-            <p>{{ __('This deployment gives every workspace its own address, so there is no single public one. Sign in to the panel and copy the address for your workspace from the agent guide page.') }}</p>
+            <h2>{{ __('This deployment needs workspace-specific connection settings') }}</h2>
+            <p>{{ __('The MCP address contains a workspace identifier, so this page does not provide a ready-to-use address or connection command. Contact an administrator to confirm whether this deployment supports workspace MCP access and obtain verified settings; do not replace or guess the workspace identifier yourself.') }}</p>
         </section>
     @else
         <section class="card">

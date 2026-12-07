@@ -15,7 +15,7 @@ use Quansitech\Cmf\Agent\Tests\TestCase;
  * 1. 匿名可访问，展示真实 MCP 地址与两种可复制文案（Claude Code 一条命令、
  *    给 agent 的固定中文提示词）。
  * 2. noindex + no-store：能被转发，但不进搜索引擎、开关切换立即生效。
- * 3. 四个开关任一关闭时仍 200 维护态；地址带 {tenant} 时让访客登录后台取。
+ * 3. 四个开关任一关闭时仍 200 维护态；地址带 {tenant} 时隐藏并准确说明部署限制。
  * 4. 地址只由部署配置拼出：伪造 Host / X-Forwarded-Host / 查询参数都改不了它。
  * 5. 页面上没有账户数据、工具清单——任何拿到链接的人看到的都是同一份公开信息。
  */
@@ -112,12 +112,32 @@ final class AgentConnectPageTest extends TestCase
     {
         config(['packstub-agents.mcp.path' => 'mcp/{tenant}']);
 
-        $this->get('/agent-connect')
-            ->assertOk()
-            ->assertSee(__('Connect from inside the panel'), false)
-            ->assertDontSee('{tenant}', false)
-            ->assertDontSee('claude mcp add', false)
-            ->assertDontSee('data-copy=', false);
+        foreach (['en', 'zh_CN'] as $locale) {
+            $this->app->setLocale($locale);
+            $data = ConnectInstructions::viewData();
+            $this->assertTrue($data['tenantScoped']);
+            $this->assertNull($data['mcpUrl']);
+            $this->assertNull($data['command']);
+            $this->assertNull($data['prompt']);
+
+            $this->withServerVariables(['HTTP_HOST' => 'evil.example.test'])
+                ->withHeader('X-Forwarded-Host', 'evil.example.test')
+                ->withHeader('X-Forwarded-Proto', 'http')
+                ->get('/agent-connect?tenant=forged-workspace&url=https://evil.example.test/mcp')
+                ->assertOk()
+                ->assertSee($locale === 'zh_CN' ? '此部署需要工作区专属接入配置' : 'This deployment needs workspace-specific connection settings', false)
+                ->assertSee(__('The MCP address contains a workspace identifier, so this page does not provide a ready-to-use address or connection command. Contact an administrator to confirm whether this deployment supports workspace MCP access and obtain verified settings; do not replace or guess the workspace identifier yourself.'), false)
+                ->assertDontSee(__('Connect from inside the panel'), false)
+                ->assertDontSee(__('This deployment gives every workspace its own address, so there is no single public one. Sign in to the panel and copy the address for your workspace from the agent guide page.'), false)
+                ->assertDontSee('https://filament.example.test/mcp', false)
+                ->assertDontSee('forged-workspace', false)
+                ->assertDontSee('evil.example.test', false)
+                ->assertDontSee('{tenant}', false)
+                ->assertDontSee('claude mcp add', false)
+                ->assertDontSee('id="claude-command"', false)
+                ->assertDontSee('id="agent-prompt"', false)
+                ->assertDontSee('data-copy=', false);
+        }
     }
 
     // ---------------------------------------------------------------

@@ -233,13 +233,32 @@ final class AgentGuidePageTest extends TestCase
     {
         config(['packstub-agents.mcp.path' => 'mcp/{tenant}']);
         $this->actingAs($this->actor(), 'web');
+        foreach (['en', 'zh_CN'] as $locale) {
+            $this->app->setLocale($locale);
+            $data = ConnectInstructions::viewData();
+            $this->assertTrue($data['tenantScoped']);
+            $this->assertNull($data['mcpUrl']);
+            $this->assertNull($data['command']);
+            $this->assertNull($data['prompt']);
 
-        $this->get('/admin/agent-guide')
-            ->assertOk()
-            ->assertSee(__('Connect from inside the panel'), false)
-            ->assertDontSee('{tenant}', false)
-            ->assertDontSee('claude mcp add', false)
-            ->assertDontSee('data-copy=', false);
+            $this->withServerVariables(['HTTP_HOST' => 'evil.example.test'])
+                ->withHeader('X-Forwarded-Host', 'evil.example.test')
+                ->withHeader('X-Forwarded-Proto', 'http')
+                ->get('/admin/agent-guide?tenant=forged-workspace&url=https://evil.example.test/mcp')
+                ->assertOk()
+                ->assertSee($locale === 'zh_CN' ? '此部署需要工作区专属接入配置' : 'This deployment needs workspace-specific connection settings', false)
+                ->assertSee(__('The MCP address contains a workspace identifier, so this page does not provide a ready-to-use address or connection command. Contact an administrator to confirm whether this deployment supports workspace MCP access and obtain verified settings; do not replace or guess the workspace identifier yourself.'), false)
+                ->assertDontSee(__('Connect from inside the panel'), false)
+                ->assertDontSee(__('This deployment gives every workspace its own address, so there is no single public one. Sign in to the panel and copy the address for your workspace from the agent guide page.'), false)
+                ->assertDontSee('https://filament.example.test/mcp', false)
+                ->assertDontSee('forged-workspace', false)
+                ->assertDontSee('evil.example.test', false)
+                ->assertDontSee('{tenant}', false)
+                ->assertDontSee('claude mcp add', false)
+                ->assertDontSee('id="claude-command"', false)
+                ->assertDontSee('id="agent-prompt"', false)
+                ->assertDontSee('data-copy=', false);
+        }
     }
 
     /** 正文不再带工具清单：即使持有 Manage:AgentToken 也不在说明页泄露。 */
