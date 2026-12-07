@@ -82,7 +82,7 @@ abstract class ResourceGetTool extends ResourceAgentTool
                 'record' => $this->serialize($record, $projected),
             ];
 
-            if ($includeVersion) {
+            if ($includeVersion && ! $this->options()->columnsBypassHits((string) $record->getKeyName())) {
                 $payload['version'] = (int) ($record->getAttribute('__agent_version') ?? 0);
             }
 

@@ -97,7 +97,7 @@ abstract class ResourceListTool extends ResourceAgentTool
                 $row = $this->serialize($record, $projected);
 
                 // 版本字段按写功能开关输出；缺版本行统一回退 0（与 get 保持一致，绝不整页省略字段）。
-                if ($includeVersion) {
+                if ($includeVersion && ! $this->options()->columnsBypassHits((string) $record->getKeyName())) {
                     $row['version'] = (int) ($record->getAttribute('__agent_version') ?? 0);
                 }
 

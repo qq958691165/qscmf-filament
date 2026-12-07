@@ -309,6 +309,10 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             $changed = [];
 
             foreach ($dirty as $attribute) {
+                if ($this->options()->columnsBypassHits($attribute)) {
+                    continue;
+                }
+
                 $pair = ['before' => $this->presentValue($before[$attribute] ?? null)];
 
                 if ($viewable && $fresh instanceof Model) {
@@ -336,8 +340,11 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         $response = [
             'resource' => $this->slug(),
             'id' => $keyAllowed ? $keyValue : null,
-            'version' => $this->versionStore()->current($written),
         ];
+
+        if ($keyAllowed) {
+            $response['version'] = $this->versionStore()->current($written);
+        }
 
         // 写后记录不在资源查询范围内（软删/租户/全局 scope 等）：只回写入状态，
         // 绝不回退内存模型、不回显 record、不泄露 changed.after。
@@ -728,7 +735,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         // （提交时仍按 required 规则校验，未提交的必填项不强制）。
         if ($this->operation() === 'create' && $field['required']) {
             $type->required();
-        } else {
+        } elseif (! $field['required']) {
             $type->nullable();
         }
 

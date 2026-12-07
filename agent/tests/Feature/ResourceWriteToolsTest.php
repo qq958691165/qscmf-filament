@@ -2300,4 +2300,123 @@ final class ResourceWriteToolsTest extends TestCase
             ResourceToolRegistry::flush();
         }
     }
+
+    private function decodedMcp(string $token, string $tool, array $arguments): array
+    {
+        $response = $this->callMcpTool($token, $tool, $arguments);
+        if ($response->status() !== 200) {
+            $this->fail($tool.' HTTP '.$response->status().': '.$response->getContent());
+        }
+        $this->assertNotSame(true, $response->json('result.isError'), $tool.' '.json_encode($response->json()));
+        $payload = json_decode((string) $response->json('result.content.0.text'), true);
+        $this->assertIsArray($payload);
+        return $payload;
+    }
+
+    public function test_mcp_bypass_key_root_and_relation_are_absent_from_all_outputs(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        Schema::table('writable_items', static function ($table): void {
+            $table->unsignedBigInteger('category_id')->nullable();
+        });
+        $parent = $this->makeRecord(['title' => 'parent-public', 'body' => 'relation-private']);
+        $record = $this->makeRecord(['title' => 'child-public', 'body' => 'root-private']);
+        $record->forceFill(['category_id' => $parent->getKey()])->save();
+        config([
+            'cmf-agent.resource_tools.columns_bypass' => ['id', 'body', 'category.body'],
+            'cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.columns' => [
+                'id' => 'ID', 'title' => 'Title', 'body' => 'Body', 'status' => 'Status',
+                'category.title' => 'Parent', 'category.body' => 'Private parent',
+            ],
+        ]);
+        ResourceToolRegistry::flush();
+        $user = $this->actor();
+        $token = $user->createToken('all', ['read', 'write', 'tool:'.$slug.'_list', 'tool:'.$slug.'_get', 'tool:'.$slug.'_create', 'tool:'.$slug.'_update'])->plainTextToken;
+        $list = $this->decodedMcp($token, $slug.'_list', []);
+        $get = $this->decodedMcp($token, $slug.'_get', ['id' => $record->getKey()]);
+        $create = $this->decodedMcp($token, $slug.'_create', ['title' => 'created-public', 'status' => 'draft']);
+        $update = $this->decodedMcp($token, $slug.'_update', ['id' => $record->getKey(), 'title' => 'changed-public']);
+        foreach ([$list, $get] as $payload) {
+            foreach (['id', 'body', 'category.body'] as $field) {
+                $this->assertArrayNotHasKey($field, $payload['columns']);
+            }
+        }
+        foreach ([$get['record'], $create['record'], $update['record'], ...$list['records']] as $row) {
+            foreach (['id', 'body', 'category.body', 'version'] as $field) {
+                $this->assertArrayNotHasKey($field, $row);
+            }
+        }
+        foreach ([$create, $update] as $payload) {
+            $this->assertNull($payload['id']);
+            $this->assertArrayNotHasKey('version', $payload);
+            $this->assertArrayNotHasKey('body', $payload['changed'] ?? []);
+        }
+        $this->assertArrayNotHasKey('version', $get);
+        $this->assertSame('parent-public', $get['record']['category.title']);
+        $all = json_encode([$list, $get, $create, $update]);
+        $this->assertStringNotContainsString('root-private', $all);
+        $this->assertStringNotContainsString('relation-private', $all);
+        $this->assertSame('root-private', $record->fresh()->body);
+        $this->assertSame('child-public', $update['changed']['title']['before']);
+        $this->assertSame('changed-public', $update['changed']['title']['after']);
+    }
+
+    public function test_update_required_schema_and_mcp_null_blank_omitted_contract_agree(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $schema = $this->toolByName($slug.'_update')->toArray()['inputSchema'];
+        $this->assertSame('string', $schema['properties']['title']['type']);
+        $this->assertNotContains('title', $schema['required'] ?? []);
+        $this->assertContains('null', (array) $schema['properties']['body']['type']);
+        $create = $this->toolByName($slug.'_create')->toArray()['inputSchema'];
+        $this->assertContains('title', $create['required']);
+        $this->assertSame('string', $create['properties']['title']['type']);
+        $record = $this->makeRecord(['title' => 'unchanged-title']);
+        $user = $this->actor();
+        $token = $user->createToken('update', ['read', 'write', 'tool:'.$slug.'_update'])->plainTextToken;
+        foreach ([null, ''] as $value) {
+            $response = $this->callMcpTool($token, $slug.'_update', ['id' => $record->getKey(), 'title' => $value])->assertOk();
+            $this->assertTrue($response->json('result.isError'));
+            $this->assertSame('unchanged-title', $record->fresh()->title);
+        }
+        $payload = $this->decodedMcp($token, $slug.'_update', ['id' => $record->getKey(), 'sku' => null]);
+        $this->assertSame('unchanged-title', $payload['record']['title']);
+        $this->assertNull($record->fresh()->sku);
+        $omitted = $this->decodedMcp($token, $slug.'_update', ['id' => $record->getKey(), 'body' => 'no-title-change']);
+        $this->assertSame('unchanged-title', $omitted['record']['title']);
+        $this->assertSame('no-title-change', $record->fresh()->body);
+    }
+
+    public function test_page_limits_normalize_independently_before_minimum(): void
+    {
+        foreach ([0, -1, 'bad', [], true, 1.5, '2e1'] as $bad) {
+            config(['cmf-agent.resource_tools.per_page_max' => $bad]);
+            $options = \Quansitech\Cmf\Agent\ResourceTools\ResourceToolOptions::fromArray(['per_page_max' => 2]);
+            $this->assertSame(1, $options->perPageMax);
+            $this->assertSame(1, $options->resolvePerPage(50));
+            config(['cmf-agent.resource_tools.per_page_max' => 2]);
+            $options = \Quansitech\Cmf\Agent\ResourceTools\ResourceToolOptions::fromArray(['per_page_max' => $bad]);
+            $this->assertSame(1, $options->perPageMax);
+        }
+        config(['cmf-agent.resource_tools.per_page_max' => '50']);
+        $options = \Quansitech\Cmf\Agent\ResourceTools\ResourceToolOptions::fromArray(['per_page_max' => '2']);
+        $this->assertSame(2, $options->perPageMax);
+    }
+
+    public function test_exclude_blocks_real_mcp_call_from_previously_granted_tool(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $record = $this->makeRecord(['title' => 'excluded-private']);
+        $user = $this->actor();
+        $token = $user->createToken('get', ['read', 'tool:'.$slug.'_get'])->plainTextToken;
+        $this->decodedMcp($token, $slug.'_get', ['id' => $record->getKey()]);
+        config(['cmf-agent.resource_tools.exclude' => [WritableTestResource::class]]);
+        $response = $this->callMcpTool($token, $slug.'_get', ['id' => $record->getKey()]);
+        $this->assertContains($response->status(), [200, 400]);
+        if ($response->status() === 200) {
+            $this->assertTrue($response->json('result.isError'));
+        }
+        $this->assertStringNotContainsString('excluded-private', $response->getContent());
+    }
+
 }

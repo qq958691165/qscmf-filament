@@ -267,6 +267,10 @@ abstract class ResourceAgentTool extends CmfAgentTool
      */
     protected function safeValue(Model $record, string $path): array
     {
+        if ($this->options()->columnsBypassHits($path)) {
+            return [false, null];
+        }
+
         $segments = explode('.', $path);
         $current = $record;
         $value = null;

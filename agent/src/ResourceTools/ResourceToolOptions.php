@@ -93,9 +93,9 @@ final class ResourceToolOptions
         ));
 
         // 分页上限取 min(硬上限 50, 全局 per_page_max, 资源级 per_page_max)。
-        $globalMax = (int) config('cmf-agent.resource_tools.per_page_max', self::HARD_PER_PAGE_MAX);
-        $configuredMax = (int) ($config['per_page_max'] ?? self::HARD_PER_PAGE_MAX);
-        $perPageMax = self::clampPerPage(min($configuredMax, $globalMax));
+        $globalMax = self::normalizePageMax(config('cmf-agent.resource_tools.per_page_max', self::HARD_PER_PAGE_MAX));
+        $configuredMax = self::normalizePageMax($config['per_page_max'] ?? self::HARD_PER_PAGE_MAX);
+        $perPageMax = min($configuredMax, $globalMax);
 
         $configuredPerPage = (int) ($config['per_page'] ?? self::DEFAULT_PER_PAGE);
         $perPage = min(self::clampPerPage($configuredPerPage), $perPageMax);
@@ -221,6 +221,18 @@ final class ResourceToolOptions
         }
 
         return function_exists('mb_substr') ? mb_substr($text, 0, 160) : substr($text, 0, 160);
+    }
+
+    /** 非法上限收紧到 1；两个上限独立规范化后才取最小值。 */
+    private static function normalizePageMax(mixed $value): int
+    {
+        if (! is_int($value) && (! is_string($value) || ! ctype_digit($value))) {
+            return 1;
+        }
+
+        $parsed = filter_var($value, FILTER_VALIDATE_INT);
+
+        return $parsed !== false && $parsed > 0 ? min($parsed, self::HARD_PER_PAGE_MAX) : 1;
     }
 
     private static function clampPerPage(int $value): int
@@ -688,7 +700,7 @@ final class ResourceToolOptions
 
         // 阻断2（第五轮）：主键同样要过敏感字段检查——声明在 $hidden / $appends / 硬禁名单中的
         // 自定义主键不得被无条件补回列清单，否则会绕过逐段检查直接进入最终响应。
-        if ($keyName === '' || $this->isSensitiveSegment($keyName, $model)) {
+        if ($keyName === '' || $this->columnsBypassHits($keyName) || $this->isSensitiveSegment($keyName, $model)) {
             return $columns;
         }
 
