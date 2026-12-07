@@ -2,7 +2,7 @@
 
 基于 [packstub/filament-agents](https://github.com/packstub/filament-agents) 的 CMF 后台 AI 助手：在 Filament 面板里提供对话页。工具使用当前用户身份运行，写入工具需要在对话里经人工批准。
 
-宿主可以开启 Packstub 的外部 MCP 端点并使用同一套工具（`POST /mcp`），令牌在 **Agent access** 页面签发。模块不依赖 `cmf-module-mcp`，也不提供自研的 `/mcp/{panel}` 端点。
+宿主可以开启 Packstub 的外部 MCP 端点并使用同一套工具（`POST /mcp`），外部客户端通过 OAuth 授权码 + PKCE 接入，不再提供手动令牌签发页面。模块不依赖 `cmf-module-mcp`，也不提供自研的 `/mcp/{panel}` 端点。
 
 ## 安装
 
@@ -17,7 +17,9 @@ php artisan filament:assets
 
 ### 启用外部 MCP
 
-默认关闭外部 MCP。配置好认证用户模型和令牌表后，在 `config/cmf-agent.php` 中将 `enable_packstub_mcp` 设为 `true`。签发页还要求 `agent_access` 开启、当前用户拥有 `Manage:AgentToken`，且用户模型声明 `createToken()`。
+默认关闭外部 MCP 和 OAuth。配置好认证用户模型、Sanctum 令牌表并执行模块迁移后，在 `config/cmf-agent.php` 中开启 `enable_packstub_mcp`、`oauth.enabled` 和 `agent_access`，同时保持 `packstub-agents.mcp.enabled` 开启。授权用户须拥有 `Manage:AgentToken`，且用户模型提供 `createToken()`。`agent_access` 沿用旧键名，现在控制新 OAuth 授权体系，不是手动签发页恢复开关。
+
+公开接入说明为 `/agent-connect`，面板说明为 `/admin/agent-guide`（实际面板前缀以宿主为准）。配置 `CMF_AGENT_PUBLIC_URL` 为可信对外基准地址；未设时使用 `app.url`，不使用访客 Host。生产接入使用 HTTPS。迁移与兼容性见 [升级说明](UPGRADING.md)。
 
 Packstub 用 Sanctum 签发 MCP 令牌，宿主认证用户模型需要 `Laravel\Sanctum\HasApiTokens`。本仓库的 `App\Models\User` 已继承 CMF 用户模型并加上该 trait，同时把 `config/auth.php`、`config/cmf-users.php` 的 model 指向 `App\Models\User`：
 
@@ -162,9 +164,11 @@ return [
     // sync（请求内执行，默认）或 queue（队列 worker）
     'driver' => env('CMF_AGENT_DRIVER', 'sync'),
 
-    // 使用 Packstub 自带的 /mcp 端点与 Agent access 令牌页
+    // 使用 Packstub 的 /mcp 端点；外部客户端仅通过 OAuth 授权
     'enable_packstub_mcp' => false,
-    'agent_access' => true,
+    'agent_access' => true, // 新 OAuth 授权体系总开关，不恢复手动签发页
+    'oauth' => ['enabled' => false],
+    'public_url' => env('CMF_AGENT_PUBLIC_URL'),
 
     // 宿主定义的 CmfAgentTool 子类
     'tools' => [
@@ -267,33 +271,31 @@ DB::transaction(function () use ($actor, $id, $newTitle, $oldTitle) {
 
 示例通过 Eloquent 保存。启用了模型审计时，审计事件会记录当前操作人。
 
-## 外部 MCP 与授权码
+## 外部 MCP 与 OAuth 授权
 
-启用后 Packstub 提供：
+配置开启后，外部客户端使用 OAuth 授权码 + PKCE（S256）流程：从 `/agent-connect` 或面板 Agent setup 复制 MCP 地址/命令，让客户端发现 OAuth 元数据并发起授权，用户在面板登录、选择工具和读写范围后同意。客户端保存返回的 access token；支持 refresh token 的客户端应保存每次轮换后的新值，不得复用旧 refresh token。
 
-- MCP 端点：`POST /mcp`
-- 令牌管理页：`/admin/agent-access`
+默认 MCP 端点是 `POST /mcp`，OAuth 路由前缀是 `/oauth`，可用配置修改。`/admin/agent-access` 手动令牌页已移除，旧路由/快照有恒拒保护，没有配置可恢复。`Manage:AgentToken` 仍用于 OAuth 授权与 MCP 调用，不是恢复旧页面的权限。
 
-具备 `Manage:AgentToken` 权限的后台用户可在 **Agent access** 页面为自己签发 Sanctum 令牌。在使用 Shield 的项目中，将此自定义权限分配给允许外部接入的角色。令牌可勾选：
+授权令牌使用 Sanctum，能力包括 `read` / `write` 与 `tool:{name}`。将 Bearer token 交由 OAuth 客户端管理，不要把真实令牌粘贴进共享文档。`/mcp` 每次调用仍检查令牌持有人、面板及 `Manage:AgentToken`，要求显式读写能力，拒绝通配 `*` 令牌和仅网页登录会话；工具仍受令牌范围和业务 Policy 约束。外部 MCP 写工具没有聊天中的逐次人工批准弹窗，应只授权必要工具。
 
-- `read` / `write`
-- `tool:{name}`：只允许调用指定工具
+当前模块的 `AgentPlugin::supportsPanel()` 仅挂载配置指定的非租户面板；不要把租户路径占位符或公开说明页当作租户支持承诺。
 
-当前模块仅挂载非租户面板。把令牌作为 `Authorization: Bearer <token>` 传给 MCP 客户端。`/mcp` 每次调用都要求令牌持有人具备 `Manage:AgentToken`，并要求令牌带显式 `read` 或 `write` 能力。通配令牌和网页登录会话无法用于该端点。`write` 也可调用只读工具，Packstub 会继续检查令牌的读写和工具范围。
+### 旧客户端迁移
 
-### 从旧 CMF MCP 切换
+旧手动令牌客户端应改用支持 OAuth 的 MCP 客户端，在上述接入说明入口发起新授权并确认工具范围；不支持 OAuth 的客户端不能继续按旧签发页操作。删除手动签发页面**不会自动撤销所有已有 Sanctum PAT**：仍满足当前 MCP 认证、能力、权限和有效期检查的已有令牌可能继续调用。要停用旧手动令牌，管理员需识别并撤销相应 PAT，避免误删其他用途令牌；此操作与升级分开审批。
 
-旧 `/mcp/admin` 令牌在删除旧令牌表后失效。请在 Agent access 页面重新签发，并把客户端地址换成 `/mcp`。旧令牌、签发权限绑定和用户模型类型合并无法由迁移回滚完整恢复。需要恢复旧版本时，应使用升级前的数据库快照并同步恢复应用版本。
+早期 OAuth 无授权链记录的迁移处理、旧 `/mcp/admin` 接入及回滚限制见 [升级说明](UPGRADING.md)。不要假定所有旧令牌都被自动转换或自动失效。
 
-部署或修改 MCP 开关后，重新生成配置和路由缓存，再用 `php artisan route:list --path=mcp -v` 确认 `POST /mcp` 包含 `AuthorizeMcpAccess`。旧路由缓存缺少授权中间件时，端点返回 503，直到重建缓存。关闭 MCP 后，缓存里残留的端点返回 404。
+部署或修改 MCP 开关后，重新生成配置和路由缓存，再用 `php artisan route:list --path=mcp -v` 确认端点包含 `AuthorizeMcpAccess`。旧路由缓存缺少授权中间件时返回 503；关闭 MCP 后，缓存残留端点返回 404。
 
 ## 权限与安全
 
 - 工具作者可以通过 `$ability` 声明工具级 Gate。省略时，Packstub 不做这项工具级检查。
 - 工具作者负责在 `execute()` 中对业务记录执行 Policy 检查，并在查询中应用数据范围。CMF 不会从工具类自动推断模型或记录权限。
 - 写入工具在聊天中需要人工批准。外部 MCP 需要带 `write` 能力的令牌。两个入口都依赖工具自身的业务授权。
-- 不需要外部 MCP 时，把 `enable_packstub_mcp` 设为 `false`，`/mcp` 与 Agent access 页面都会关闭。
-- `agent_access=false` 关闭后台签发页。外部 MCP 仍由 `enable_packstub_mcp` 独立控制。
+- 不需要外部 MCP 时，把 `enable_packstub_mcp` 设为 `false`；MCP 与 OAuth 路由受开关保护，说明页显示维护态。
+- `agent_access=false` 阻止新 OAuth 授权同意并使说明页显示维护态（不关闭 token/refresh/revoke 端点）；不是撤销操作，MCP 中间件不检查此键。`oauth.enabled=false` 同样不能当作撤销已有 PAT 的方式。需停止已有客户端时，关闭 MCP 或另行撤销对应令牌。
 - `driver=queue` 时任务在 console 环境执行；若要让模型审计写入，需在宿主的 `config/audit.php` 设置 `'console' => true`，否则建议保持默认 `sync`。
 - 已使用队列的项目升级时，先让旧任务执行完，再部署并重启 worker。此版本只替换新派发的任务，已入队的旧任务仍保存原来的任务类。
 

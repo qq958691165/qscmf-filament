@@ -1,0 +1,42 @@
+# Agent OAuth-only 升级说明
+
+本说明对应包含 OAuth、ResourceTools、prestart 和默认花费限制变更的版本（PR #12），不是既有已发布版本号承诺。发布者应明确版本与变更范围后再发布；生产配置、迁移和部署须另行批准。
+
+## 行为变化与客户端迁移
+
+- 手动 `/admin/agent-access` 签发页永久移除，不提供恢复开关；残留缓存路由和旧 Livewire 快照也被拒绝。此变更是 OAuth-only 产品选择，旧书签和旧操作说明不再适用。
+- 使用公开 `/agent-connect` 或面板 `/admin/agent-guide` 的说明，让支持 OAuth 授权码 + PKCE（S256）的客户端重新发起授权，在面板登录后勾选必要工具和读写范围。地址前缀以实际部署配置为准；不支持 OAuth 的客户端需要升级或替换，不能通过旧签发页取得新令牌。
+- 原手动 Sanctum PAT 不因页面移除自动全部失效，也不会自动转成 OAuth 授权链。仍满足当前 MCP 的认证、有效期、显式 read/write、工具范围和 Manage:AgentToken 权限检查者可能继续调用。管理员如需退役它们，应单独识别并撤销对应 PAT，不要清空整个 personal_access_tokens 表。
+- OAuth access token 仍由 Sanctum 承载。正常轮换时客户端必须保存新的 refresh token；旧值重放会触发对应授权链撤销，不能把失败请求无限重试。
+- `agent_access`（env 名仍为 `CMF_AGENT_ACCESS_PAGE`）沿用旧键，但只阻止新授权同意并令说明页显示维护态；它不关闭 token/refresh/revoke 端点，也不撤销现有 PAT。`oauth.enabled=false` 关闭 OAuth 路由（含缓存路由的请求检查），不是 PAT 撤销机制。停止 MCP 调用应关闭 `enable_packstub_mcp` 或撤销具体令牌。
+- 旧 CMF `/mcp/admin` 不由本模块提供。旧表删除、用户类型合并等历史迁移是否已经执行，必须由宿主检查；本次新增迁移不会自动把旧系统令牌转换为 OAuth。客户端应按当前说明改用实际 MCP 地址并重新授权。
+
+## 配置与发布检查
+
+1. 确认认证模型具备 Sanctum `HasApiTokens`，令牌表存在，授权用户拥有 `Manage:AgentToken`。
+2. 开启 `cmf-agent.enable_packstub_mcp`、`cmf-agent.oauth.enabled`、`cmf-agent.agent_access` 和 `packstub-agents.mcp.enabled`；设置可信 `CMF_AGENT_PUBLIC_URL`，生产使用 HTTPS。不要从访客 Host 拼接共享接入地址。
+3. 核对迁移执行状态并在批准窗口执行迁移；迁移不只增加测试表，详见下一节。启用缓存时重建配置/路由缓存，核对 MCP 含 `AuthorizeMcpAccess`，OAuth 元数据与真实端点一致。
+4. 以最终版本完成 OAuth 授权、工具范围与 Policy 拒绝、令牌刷新/撤销、聊天首轮流式和说明页回归。当前插件只支持指定的非租户面板，租户路径部署需单独确认，不要把占位符地址交给客户端。
+5. 自动资源工具默认关闭；写工具还需全局及逐资源显式启用，不生成 delete。外部 MCP 写入没有聊天逐次审批弹窗，需核对字段策略与最小工具授权。
+6. 六项花费限制的 env 未设置时默认为 null（不限）；显式值仍生效，运营层覆盖仍可适用。通过 `cmf-agent.spend_limits` 或其 AGENT_* env 配置这六项，不要依赖宿主 `packstub-agents.limits` 同名项覆盖模块 boot 合并。`prompt_max_chars` 保留 2000。发布前评估费用风险并配置所需限额。
+
+## 三份生产迁移的真实影响
+
+| 迁移 | up 行为 | down / 不可逆部分 |
+| --- | --- | --- |
+| `database/migrations/2026_12_10_000001_create_cmf_agent_oauth_tables.php` | 创建 OAuth clients、codes、tokens、chains、events 五表 | down 删除这些表及其授权/审计数据；不会据此保证关联 Sanctum PAT 全部撤销 |
+| `database/migrations/2026_12_11_000001_add_chain_id_and_revoke_legacy_oauth.php` | 兼容已执行早期基础迁移的宿主：补 chains 表与 chain_id 列；从已有 codes/tokens 回填链；对 chain_id 为 NULL 的旧 OAuth token 标记撤销，并删除其 access_token_id 精确关联的 PAT；消费无链且未消费的授权码 | down 有意为空，不恢复被删 PAT、不还原撤销/消费状态、不删除链字段；重新授权是恢复这些客户端访问的方式 |
+| `database/migrations/2026_12_12_000001_create_cmf_agent_write_versions_table.php` | 创建 cmf_agent_write_versions，存储资源记录的乐观并发版本 | down 删除版本表与版本历史，不能视为无损操作；运行中的写工具依赖此表 |
+
+补偿迁移不是“撤销所有旧令牌”：只按无链 OAuth token 记录中的 access_token_id 删除对应 PAT；无关手动 PAT 不在该筛选范围。全新安装的基础迁移已经创建链结构，通常没有旧授权需要撤销；升级前仍须检查实际数据。
+
+实现依据：上述三份迁移、`src/Http/AuthorizeMcpAccess.php`、`src/AgentPlugin.php`、`src/CmfAgentServiceProvider.php`、`src/OAuth/OAuthIssuer.php`。这不是迁移命令的自动执行指令。
+
+## 回滚边界
+
+- 未部署时可撤回代码提交或 PR，但先检查后续依赖；不能只回到缺少路由/面板接线的早期说明页提交。
+- 已部署时先停止流量/写入并核对新旧应用、队列任务、迁移与授权状态，再制定回滚步骤；不要盲目 migrate:rollback。基础迁移 down 会丢授权数据，补偿迁移 down 不恢复旧凭据，版本表 down 会丢并发历史。
+- 删除 OAuth 数据表不会可靠撤销所有已经签发的 Sanctum PAT；回滚应用前需另行评估它们是否仍可被旧认证链使用。
+- 如确需恢复升级前数据，须在批准的恢复窗口使用升级前的一致性数据库快照并同步恢复代码；这会影响快照后的新授权和业务写入，不能保证无损。撤销、到期、已删除的令牌不要通过改标记“恢复有效”，应重新授权。
+
+常规安装与接入见 [README](README.md)。
