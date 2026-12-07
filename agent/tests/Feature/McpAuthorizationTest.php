@@ -49,6 +49,7 @@ final class McpAuthorizationTest extends TestCase
         $app['config']->set('cmf-agent.tools', [RegisteredTestTool::class, FailingTestTool::class, WritingTestTool::class]);
         $app['config']->set('packstub-agents.mcp.enabled', true);
         $app['config']->set('packstub-agents.tool_log.enabled', true);
+
     }
 
     protected function defineDatabaseMigrations(): void
@@ -122,15 +123,27 @@ final class McpAuthorizationTest extends TestCase
         $this->assertSame(['工具执行失败。', '工具执行失败。'], AgentToolCall::query()->where('tool', 'failing_test_tool')->pluck('error')->all());
     }
 
-    public function test_hidden_token_page_is_denied_even_when_its_route_still_exists(): void
+    public function test_manual_token_page_is_never_registered_and_its_route_is_refused(): void
     {
         $actor = $this->actor();
         $token = $actor->createToken('Read', ['read'])->plainTextToken;
         $this->actingAs($actor, 'web');
 
-        $this->assertTrue(AgentAccess::canAccess());
-        $this->assertTrue(Route::has('filament.admin.pages.agent-access'));
+        // The manual token page is gone for good: only the Agent 接入 guide page is registered,
+        // and no config value brings the hand-minted token table back.
+        $this->assertFalse(Route::has('filament.admin.pages.agent-access'));
+        $this->assertTrue(Route::has('filament.admin.pages.agent-guide'));
+        $this->assertFalse(AgentAccess::canAccess());
+
+        // Neither a cached route nor the token system master switch revives it.
+        $this->get('/admin/agent-access')->assertNotFound();
+
         config(['cmf-agent.agent_access' => false]);
+        $this->assertFalse(AgentAccess::canAccess());
+        $this->get('/admin/agent-access')->assertNotFound();
+        $this->mcp($token)->assertOk();
+
+        config(['cmf-agent.agent_access' => true]);
         $this->assertFalse(AgentAccess::canAccess());
         $this->get('/admin/agent-access')->assertNotFound();
         $this->mcp($token)->assertOk();

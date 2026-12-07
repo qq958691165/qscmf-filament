@@ -1,0 +1,534 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Quansitech\Cmf\Agent\ResourceTools;
+
+use Filament\Facades\Filament;
+use Filament\Panel;
+use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Gate;
+use Laravel\Mcp\Request;
+use Quansitech\Cmf\Agent\CmfAgentTool;
+use Quansitech\Cmf\Agent\ToolRejection;
+use Throwable;
+
+/**
+ * 由 Filament Resource 自动生成的只读 MCP 工具的共同父类。
+ *
+ * 具体子类（{slug}_list / {slug}_get）由 ResourceToolRegistry 生成并落盘，都是本类的真实 final 子类，
+ * 因此可像手写工具一样被 Packstub 当作 class-string 处理（tools/list、令牌勾选清单等）。
+ *
+ * 权限两层（阻断1）：
+ *  - 注册层 shouldRegister(): 用 viewAny（Resource/Policy 期望“对模型类”的 viewAny）。
+ *  - 执行层（ResourceListTool/ResourceGetTool 的 execute）：list→viewAny，get→view($user,$record)。
+ */
+abstract class ResourceAgentTool extends CmfAgentTool
+{
+    /** @var class-string<\Filament\Resources\Resource> */
+    protected static string $resource;
+
+    public function shouldRegister(): bool
+    {
+        if (! parent::shouldRegister()) {
+            return false;
+        }
+
+        $actor = auth()->user();
+
+        if (! $actor instanceof Authenticatable) {
+            return false;
+        }
+
+        try {
+            $model = static::$resource::getModel();
+        } catch (Throwable) {
+            return false;
+        }
+
+        // 阻断3：请求期再按“当前面板是否真的注册了该 Resource”收紧白名单——
+        // 生成期不再依赖面板，避免面板资源尚未 discover 时工具丢失；这里补上成员校验。
+        if (! $this->resourceIsOnPanel()) {
+            return false;
+        }
+
+        return $this->registrationAllows($actor, $model);
+    }
+
+    /**
+     * 注册层权限：默认只要求 viewAny（对模型类）。写工具子类会在此基础上追加 create / update。
+     *
+     * 注意：参数是模型类名（class-string），不是模型实例——viewAny 正好期望类名；
+     * 需要实例的 update 由写工具子类自行 new 出来。
+     */
+    protected function registrationAllows(Authenticatable $actor, string $modelClass): bool
+    {
+        try {
+            return Gate::forUser($actor)->allows('viewAny', $modelClass);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    public function resourceIsOnPanel(): bool
+    {
+        try {
+            $panel = Filament::getCurrentPanel();
+
+            if (! $panel instanceof Panel) {
+                $panel = Filament::getPanel((string) config('cmf-agent.panel', 'admin'));
+            }
+        } catch (Throwable) {
+            return false;
+        }
+
+        if (! $panel instanceof Panel) {
+            return false;
+        }
+
+        try {
+            return in_array(static::$resource, $panel->getResources(), true);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * 取当前认证用户；缺失时抛 ToolRejection（在 HandlesToolResponses 层被脱敏为工具错误）。
+     */
+    protected function requireActor(): Authenticatable
+    {
+        $actor = auth()->user();
+
+        if (! $actor instanceof Authenticatable) {
+            throw new ToolRejection('未认证。');
+        }
+
+        return $actor;
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    protected function columns(): array
+    {
+        return $this->options()->columnsFor(static::$resource);
+    }
+
+    protected function slug(): string
+    {
+        return ResourceToolRegistry::slugFor(static::$resource);
+    }
+
+    /**
+     * 该工具绑定的资源类（展示 slug 可能相同，但资源标识始终可靠，供测试/诊断使用）。
+     *
+     * @return class-string<\Filament\Resources\Resource>
+     */
+    public function resourceClass(): string
+    {
+        return static::$resource;
+    }
+
+    protected function label(): string
+    {
+        try {
+            return (string) static::$resource::getModelLabel();
+        } catch (Throwable) {
+            return $this->slug();
+        }
+    }
+
+    protected function pluralLabel(): string
+    {
+        try {
+            return (string) static::$resource::getPluralModelLabel();
+        } catch (Throwable) {
+            return $this->label();
+        }
+    }
+
+    /**
+     * 把一条记录序列化为“列名 => 值”。敏感字段检查在**最终响应**统一执行（阻断2）：
+     * 仅返回通过逐段检查的列，绝不因为某列是关系属性就整体放行。
+     *
+     * @return array<string, mixed>
+     */
+    protected function serialize(Model $record, ?array $allowedFields = null): array
+    {
+        // 阻断2（第五轮）：主键也走与普通字段相同的敏感字段检查与叶值归一化，
+        // 避免声明在 $hidden / 硬禁名单中的自定义主键绕过约束直接进入响应。
+        $keyName = (string) $record->getKeyName();
+        [$keyAllowed, $keyValue] = $this->safeValue($record, $keyName);
+        $keyIncluded = $allowedFields === null || isset($allowedFields[strtolower($keyName)]);
+        $row = ($keyAllowed && $keyIncluded) ? [$keyName => $keyValue] : [];
+
+        foreach ($this->columns() as $attribute => $label) {
+            $attribute = (string) $attribute;
+
+            if ($attribute === '' || array_key_exists($attribute, $row)) {
+                continue;
+            }
+
+            // 资源查询用了显式投影时，只输出投影覆盖的字段，避免投影之外的列
+            // （如原投影未选的 status）被序列化泄露。
+            if ($allowedFields !== null) {
+                $first = strtolower(explode('.', $attribute)[0]);
+
+                if (! isset($allowedFields[$first])) {
+                    continue;
+                }
+            }
+
+            [$allowed, $value] = $this->safeValue($record, $attribute);
+
+            if ($allowed) {
+                $row[$attribute] = $value;
+            }
+        }
+
+        return $row;
+    }
+
+    /**
+     * 沿字段路径逐级读取，并在每一级实际模型上检查敏感字段（含关联模型自身的 $hidden / 硬禁字段）。
+     *
+     * @return array{bool, mixed}
+     */
+    protected function safeValue(Model $record, string $path): array
+    {
+        $segments = explode('.', $path);
+        $current = $record;
+        $value = null;
+
+        foreach ($segments as $index => $segment) {
+            $segment = (string) $segment;
+
+            if (! $current instanceof Model || $segment === '') {
+                return [false, null];
+            }
+
+            if ($this->options()->isSensitiveSegment($segment, $current)) {
+                return [false, null];
+            }
+
+            $value = $current->getAttribute($segment);
+
+            if ($index !== count($segments) - 1) {
+                $current = $value;
+            }
+        }
+
+        return $this->normalizeLeaf($value);
+    }
+
+    /**
+     * 阻断2：末段值只能是标量或 null。关联集合 / JSON cast / 访问器返回的对象或数组一律拒绝，
+     * 避免整块结构化数据绕过逐段敏感字段检查进入最终响应。确需结构化字段时，请改用明确的子字段投影。
+     *
+     * @return array{bool, mixed}
+     */
+    private function normalizeLeaf(mixed $value): array
+    {
+        if ($value === null) {
+            return [true, null];
+        }
+
+        if (is_bool($value) || is_int($value) || is_float($value) || is_string($value)) {
+            return [true, $value];
+        }
+
+        if ($value instanceof \DateTimeInterface) {
+            return [true, $value->format(\DateTimeInterface::ATOM)];
+        }
+
+        if ($value instanceof \BackedEnum) {
+            return $this->normalizeLeaf($value->value);
+        }
+
+        if ($value instanceof \UnitEnum) {
+            return [true, $value->name];
+        }
+
+        // 结构化对象（Eloquent 模型 / 集合 / JSON cast / Arrayable / JsonSerializable）一律拒绝：
+        // Eloquent Model 实现了 __toString() 因而属于 Stringable，若不先拦截会把整个关联模型
+        // toJson() 后当作叶值泄露。确需结构化字段时请改用明确的子字段投影。
+        if ($value instanceof \Illuminate\Database\Eloquent\Model
+            || $value instanceof \Illuminate\Contracts\Support\Arrayable
+            || $value instanceof \JsonSerializable) {
+            return [false, null];
+        }
+
+        // 阻断2（第五轮）：不再接受任意 Stringable —— 访问器返回的自定义值对象可借 __toString()
+        // 把整块数据序列化为字符串，从而绕过逐段敏感字段检查。仅保留上面明确支持的日期/枚举等类型，
+        // 其余 Stringable/对象一律要求显式子字段投影。
+        return [false, null];
+    }
+
+    /**
+     * 执行“带版本子查询”的读操作：版本表缺失（如未迁移）时 fail-closed 成可诊断错误，
+     * 而不是把基础设施错误吞成通用「工具执行失败。」。写关闭（无版本子查询）时保留原始错误。
+     */
+    protected function guardVersionedRead(bool $includeVersion, callable $fn): mixed
+    {
+        try {
+            return $fn();
+        } catch (QueryException $e) {
+            if ($includeVersion && str_contains($e->getMessage(), \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)) {
+                throw new ToolRejection('并发版本存储不可用（请确认已执行 cmf-agent 迁移后重试）。');
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * 在资源查询上追加“版本列”，且绝不破坏资源已有的字段投影。
+     *
+     *  - 无显式投影（columns === null）：补默认列 table.* 后追加版本子查询；
+     *  - 有显式投影：只追加版本子查询，绝不新增/覆盖其它列（保留投影别名与作用域）；
+     *  - 显式投影未含主键：跳过版本子查询（version 回退 0），不报错。
+     *
+     * 返回是否已追加版本列。
+     */
+    protected function addVersionColumn(Builder $query, string $modelClass, bool $includeVersion): bool
+    {
+        if (! $includeVersion) {
+            return false;
+        }
+
+        $columns = $query->getQuery()->columns;
+        $model = $query->getModel();
+        $keyName = $model->getKeyName();
+        $projected = $this->projectedFieldNames($columns, $query->getQuery()->getGrammar(), $query->getConnection()->getDriverName());
+
+        // 仅在“完全没有显式投影”时补默认列；已有投影（含 table.* / select('*')）一律不新增 table.*，
+        // 避免重复列覆盖资源自己做的脱敏投影（如 'public-title' AS title）。
+        if ($columns === null) {
+            $query->addSelect($model->getTable().'.*');
+        }
+
+        $keyIncluded = $projected === null || isset($projected[strtolower($keyName)]);
+
+        if (! $keyIncluded) {
+            return false;
+        }
+
+        $query->selectSub(
+            $this->versionStore()->versionSubquery(
+                $query->getConnection(),
+                $modelClass,
+                $model->qualifyColumn($keyName),
+            ),
+            '__agent_version',
+        );
+
+        return true;
+    }
+
+    /**
+     * 解析资源查询显式投影，返回“输出顶层字段名集合”（小写）；无显式投影或含 * 时返回 null（表示全部）。
+     *
+     * @param  array<int, mixed>|null  $columns
+     * @return array<string, true>|null
+     */
+    protected function projectedFieldNames(?array $columns, ?\Illuminate\Database\Grammar $grammar = null, ?string $driver = null): ?array
+    {
+        if ($columns === null) {
+            return null;
+        }
+
+        $names = [];
+
+        foreach ($columns as $column) {
+            // 必须先把 Expression（DB::raw 等）按其 grammar 求值成 SQL 文本，Expression 无 __toString。
+            if ($column instanceof \Illuminate\Contracts\Database\Query\Expression) {
+                $column = $grammar !== null ? (string) $column->getValue($grammar) : '';
+            }
+
+            $sql = trim((string) $column);
+
+            if ($sql === '') {
+                continue;
+            }
+
+            foreach ($this->splitTopLevelColumnList($sql, $driver) as $segment) {
+                $sql = trim($segment);
+
+                if ($sql === '') {
+                    continue;
+                }
+
+                if ($sql === '*') {
+                    return null;
+                }
+
+                // 显式 AS 别名：'public-title' AS title / count(*) AS total
+                if (preg_match('/\bas\s+[`"\[]?([a-zA-Z0-9_]+)[`"\]]?\s*$/i', $sql, $m) === 1) {
+                    $names[strtolower($m[1])] = true;
+                    continue;
+                }
+
+                // SQLite / MySQL 支持的隐式别名（无 AS）：'public-title' title / count(*) total。
+                // 要求别名前有空白，避免把 table.column 误判成别名。
+                if (preg_match('/\s+[`"\[]?([a-zA-Z0-9_]+)[`"\]]?\s*$/i', $sql, $m) === 1) {
+                    $names[strtolower($m[1])] = true;
+                    continue;
+                }
+
+                $parts = explode('.', preg_replace('/\s+.*$/', '', $sql) ?? $sql);
+                $leaf = trim((string) end($parts), "`\"[] ");
+
+                if ($leaf === '*') {
+                    return null;
+                }
+
+                if ($leaf !== '') {
+                    $names[strtolower($leaf)] = true;
+                }
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * 按顶层逗号切分一条投影 SQL，忽略括号内（函数参数）与引号/标识符内的逗号。
+     *
+     * @return array<int, string>
+     */
+    private function splitTopLevelColumnList(string $sql, ?string $driver = null): array
+    {
+        $close = ["'" => "'", '"' => '"', '`' => '`', '[' => ']'];
+        $segments = [];
+        $current = '';
+        $depth = 0;
+        $len = strlen($sql);
+        $quoteClose = null;
+        // SQLite 字符串字面量不使用反斜杠转义（用双写单引号 '' 表示单引号）；MySQL 等方言反斜杠是转义符。
+        $backslashEscapes = $driver === null || ! in_array(strtolower((string) $driver), ['sqlite', 'sqlite3'], true);
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $sql[$i];
+
+            if ($quoteClose !== null) {
+                $current .= $ch;
+
+                if ($backslashEscapes && $ch === chr(92) && $i + 1 < $len) {
+                    $current .= $sql[++$i];
+                } elseif ($ch === $quoteClose) {
+                    // SQL 双写引号/括号转义（'' "" `` ]]）。
+                    if ($i + 1 < $len && $sql[$i + 1] === $quoteClose) {
+                        $current .= $sql[++$i];
+                    } else {
+                        $quoteClose = null;
+                    }
+                }
+
+                continue;
+            }
+
+            if (isset($close[$ch])) {
+                $quoteClose = $close[$ch];
+                $current .= $ch;
+            } elseif ($ch === '(') {
+                $depth++;
+                $current .= $ch;
+            } elseif ($ch === ')') {
+                if ($depth > 0) {
+                    $depth--;
+                }
+                $current .= $ch;
+            } elseif ($ch === ',' && $depth === 0) {
+                $segments[] = trim($current);
+                $current = '';
+            } else {
+                $current .= $ch;
+            }
+        }
+
+        $tail = trim($current);
+
+        if ($tail !== '') {
+            $segments[] = $tail;
+        }
+
+        return $segments;
+    }
+
+    /**
+     * 以“实际查询返回的字段名”（hydrate 后模型的属性名）推导投影允许字段集合。
+     *
+     * 相比解析 SQL 文本，这一步天然兼容任意别名写法（AS / 隐式别名 / 函数表达式等），
+     * 是投影校验的最终依据；排除内部版本列 __agent_version。返回小写键集合。
+     *
+     * @return array<string, true>
+     */
+    protected function projectedFieldNamesFromRecord(Model $record): array
+    {
+        $names = [];
+
+        foreach (array_keys($record->getAttributes()) as $attribute) {
+            $attribute = strtolower((string) $attribute);
+
+            if ($attribute === '' || $attribute === '__agent_version') {
+                continue;
+            }
+
+            $names[$attribute] = true;
+        }
+
+        return $names;
+    }
+
+    /**
+     * 资源列元数据按显式投影过滤（仅当有显式投影时）；无投影返回全部列。
+     *
+     * @param  array<string, true>|null  $allowedFields
+     * @return array<string, string>
+     */
+    protected function filteredColumns(?array $allowedFields): array
+    {
+        $columns = $this->columns();
+
+        if ($allowedFields === null) {
+            return $columns;
+        }
+
+        $filtered = [];
+
+        foreach ($columns as $attribute => $label) {
+            $first = strtolower(explode('.', (string) $attribute)[0]);
+
+            if (isset($allowedFields[$first])) {
+                $filtered[$attribute] = $label;
+            }
+        }
+
+        return $filtered;
+    }
+
+    /**
+     * 写工具并发版本存储（独立于记录表，updated_at 保持真实时间）。
+     */
+    protected function versionStore(): \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore
+    {
+        return new \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore;
+    }
+
+    /**
+     * 仅在写工具启用时才在 get/list 回传 version（只读部署默认关闭写工具，不引入对版本表的依赖）。
+     */
+    protected function versionIncluded(): bool
+    {
+        return (bool) config('cmf-agent.resource_tools.write_tools.enabled', false);
+    }
+
+    protected function options(): ResourceToolOptions
+    {
+        return ResourceToolRegistry::optionsFor(static::$resource);
+    }
+}

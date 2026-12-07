@@ -1,0 +1,2248 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Quansitech\Cmf\Agent\Tests\Feature;
+
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Str;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Testing\TestResponse;
+use Laravel\Mcp\Request as McpRequest;
+use Laravel\Sanctum\SanctumServiceProvider;
+use Quansitech\Cmf\Agent\AgentPlugin;
+use Quansitech\Cmf\Agent\CmfAgentTool;
+use Quansitech\Cmf\Agent\ResourceTools\ResourceToolOptions;
+use Quansitech\Cmf\Agent\ResourceTools\ResourceToolRegistry;
+use Quansitech\Cmf\Agent\ResourceTools\Support\FormFieldInspector;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Models\WritableItem;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\AdminPanelProvider;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\WriteTestPanelProvider;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Resources\WritableTestResource;
+use Quansitech\Cmf\Agent\Tests\TestCase;
+use Quansitech\Cmf\Agent\ToolRejection;
+use ReflectionClass;
+use ReflectionMethod;
+
+/**
+ * 阶段3：Filament Resource 写工具（create / update）自动生成 + 三层权限 + MCP 逐工具授权。
+ */
+final class ResourceWriteToolsTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function getPackageProviders($app): array
+    {
+        return array_map(static fn (string $provider): string => $provider === AdminPanelProvider::class
+            ? WriteTestPanelProvider::class : $provider, [...parent::getPackageProviders($app), SanctumServiceProvider::class]);
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        parent::defineEnvironment($app);
+
+        $app['config']->set('cmf-agent.enable_packstub_mcp', true);
+        $app['config']->set('packstub-agents.mcp.enabled', true);
+        $app['config']->set('packstub-agents.tool_log.enabled', false);
+
+        $app['config']->set('cmf-agent.resource_tools', [
+            'enabled' => true,
+            'cache_path' => sys_get_temp_dir().'/cmf-agent-write-test',
+            'binding_path' => sys_get_temp_dir().'/cmf-agent-write-test/tool-name-bindings.json',
+            'resources' => [
+                WritableTestResource::class => [
+                    'tools' => ['list', 'get', 'create', 'update'],
+                    'per_page' => 5,
+                    'per_page_max' => 10,
+                ],
+            ],
+            'write_tools' => [
+                'enabled' => true,
+                'require_explicit_scope' => true,
+            ],
+        ]);
+    }
+
+    protected function defineDatabaseMigrations(): void
+    {
+        parent::defineDatabaseMigrations();
+        $this->loadMigrationsFrom(dirname((new ReflectionClass(SanctumServiceProvider::class))->getFileName(), 2).'/database/migrations');
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        ResourceToolRegistry::forgetNameBindings();
+        ResourceToolRegistry::flush();
+
+        // 复位测试开关，避免跨用例泄漏（尤其是命名连接相关开关）。
+        WritableItem::$connectionOverride = null;
+        WritableItem::$hideHiddenTitle = false;
+        WritableItem::$emptyFillable = false;
+        WritableTestResource::$queryConnectionOverride = null;
+        WritableTestResource::$projectionOverride = null;
+        WritableTestResource::$breakTable = false;
+    }
+
+    // ---------------------------------------------------------------------
+    // 生成与开关
+    // ---------------------------------------------------------------------
+
+    public function test_registry_generates_four_tools_when_write_enabled(): void
+    {
+        $classes = $this->generatedClasses();
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+
+        $names = array_map(static fn (string $class): string => app($class)->name(), $classes);
+
+        $this->assertCount(4, $classes);
+        $this->assertEqualsCanonicalizing(
+            [$slug.'_list', $slug.'_get', $slug.'_create', $slug.'_update'],
+            $names,
+        );
+    }
+
+    public function test_write_kinds_are_dropped_when_write_tools_disabled(): void
+    {
+        config(['cmf-agent.resource_tools.write_tools.enabled' => false]);
+
+        $options = ResourceToolOptions::fromArray(['tools' => ['list', 'get', 'create', 'update']]);
+
+        $this->assertSame(['list', 'get'], $options->tools);
+    }
+
+    public function test_write_tool_schema_excludes_unsafe_fields_and_is_not_readonly(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+
+        $create = $this->toolByName($slug.'_create')->toArray();
+        $update = $this->toolByName($slug.'_update')->toArray();
+        $list = $this->toolByName($slug.'_list')->toArray();
+
+        // 可写字段：title/body/quantity/is_active/status/sku（均可见列 + fillable + 安全表单）
+        foreach (['title', 'body', 'quantity', 'is_active', 'status', 'sku'] as $field) {
+            $this->assertArrayHasKey($field, $create['inputSchema']['properties']);
+        }
+
+        // 危险字段：hidden 敏感、关系型 Select、FileUpload、非 fillable、disabled 一律不进 schema
+        foreach (['secret', 'category_id', 'attachment', 'not_fillable', 'locked'] as $field) {
+            $this->assertArrayNotHasKey($field, $create['inputSchema']['properties']);
+        }
+
+        // update 额外带 id 与 expected_updated_at
+        $this->assertArrayHasKey('id', $update['inputSchema']['properties']);
+        $this->assertArrayHasKey('expected_updated_at', $update['inputSchema']['properties']);
+
+        // 写工具不得带 IsReadOnly（否则聊天侧不会进入审批）
+        $this->assertFalse((bool) ($create['annotations']['readOnlyHint'] ?? false));
+        $this->assertFalse((bool) ($update['annotations']['readOnlyHint'] ?? false));
+        $this->assertTrue((bool) ($list['annotations']['readOnlyHint'] ?? false));
+    }
+
+    // ---------------------------------------------------------------------
+    // 注册层权限（write / create / update）
+    // ---------------------------------------------------------------------
+
+    public function test_write_tool_is_not_registered_without_write_ability(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+        $user = $this->makeUser();
+        $this->actingAs($user, 'web');
+
+        // 有写能力 + viewAny + create → 注册
+        $this->grantPolicies();
+        $this->assertTrue($create->shouldRegister());
+
+        // 缺 write 能力 → 整类不注册（即使 create 有权限）
+        $this->grantPolicies(write: false);
+        $this->assertFalse($create->shouldRegister());
+    }
+
+    public function test_create_and_update_registration_require_their_gate_ability(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+        $update = $this->toolByName($slug.'_update');
+        $user = $this->makeUser();
+        $this->actingAs($user, 'web');
+
+        // write 有、create/update 各自有
+        $this->grantPolicies();
+        $this->assertTrue($create->shouldRegister());
+        $this->assertTrue($update->shouldRegister());
+
+        // write 有但 create 拒 → create 不注册，update 仍注册
+        $this->grantPolicies(create: false);
+        $this->assertFalse($create->shouldRegister());
+        $this->assertTrue($update->shouldRegister());
+
+        // write 有但 update 拒 → update 不注册
+        $this->grantPolicies(update: false);
+        $this->assertFalse($update->shouldRegister());
+    }
+
+    // ---------------------------------------------------------------------
+    // 执行层：create
+    // ---------------------------------------------------------------------
+
+    public function test_create_execute_persists_and_returns_record(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        $result = $this->invokeExecute($create, new McpRequest([
+            'title' => '你好世界',
+            'body' => '正文',
+            'quantity' => 3,
+            'is_active' => true,
+            'status' => 'draft',
+        ]));
+
+        $this->assertIsInt($result['id']);
+        $this->assertSame('你好世界', $result['record']['title']);
+        // create 成功后并发版本初始化为 1。
+        $this->assertSame(1, $result['version']);
+
+        $row = WritableItem::query()->findOrFail($result['id']);
+        $this->assertSame('你好世界', $row->title);
+        $this->assertSame(3, (int) $row->quantity);
+        $this->assertTrue((bool) $row->is_active);
+        $this->assertSame('draft', $row->status);
+
+        // 生成记录后，只读 get 工具可读到它（读写同一份数据）
+        $get = $this->toolByName($slug.'_get');
+        $fetched = $this->invokeExecute($get, new McpRequest(['id' => $result['id']]));
+        $this->assertSame('你好世界', $fetched['record']['title']);
+        // get 与 list 都回传并发版本（写工具启用时），供客户端作为 expected_version 使用。
+        $this->assertSame(1, $fetched['version']);
+        $listed = $this->invokeExecute($this->toolByName($slug.'_list'), new McpRequest([]));
+        $this->assertSame(1, $listed['records'][0]['version']);
+    }
+
+    public function test_create_is_denied_when_create_gate_denies(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $user = $this->actor(create: false);
+        $this->actingAs($user, 'web');
+
+        $this->expectException(ToolRejection::class);
+        $this->expectExceptionMessage('无权创建该资源。');
+
+        $this->invokeExecute($create, new McpRequest(['title' => 'x', 'status' => 'draft']));
+    }
+
+    // ---------------------------------------------------------------------
+    // 执行层：update
+    // ---------------------------------------------------------------------
+
+    public function test_update_execute_persists_and_reports_before_after(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题', 'quantity' => 1]);
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        $result = $this->invokeExecute($update, new McpRequest([
+            'id' => $record->getKey(),
+            'title' => '新标题',
+            'quantity' => 2,
+        ]));
+
+        $this->assertSame('旧标题', $result['changed']['title']['before']);
+        $this->assertSame('新标题', $result['changed']['title']['after']);
+        $this->assertSame(1, $result['changed']['quantity']['before']);
+        $this->assertSame(2, $result['changed']['quantity']['after']);
+
+        $fresh = $record->fresh();
+        $this->assertSame('新标题', $fresh->title);
+        $this->assertSame(2, (int) $fresh->quantity);
+        // 未提交的字段保持原值（部分更新）
+        $this->assertSame('草稿正文', $fresh->body);
+    }
+
+    public function test_update_is_denied_at_record_level_gate(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+
+        $user = $this->makeUser();
+        $this->grantPolicies();
+        // 类级 update 放行（实例尚未持久化），记录级 update 拒绝（记录已存在）。
+        Gate::define('update', static fn (TestUser $u, mixed $target = null): bool
+            => ! ($target instanceof WritableItem) || ! $target->exists);
+        $this->actingAs($user, 'web');
+
+        $this->expectException(ToolRejection::class);
+        $this->expectExceptionMessage('无权修改该记录。');
+
+        $this->invokeExecute($update, new McpRequest(['id' => $record->getKey(), 'title' => 'x']));
+    }
+
+    public function test_update_optimistic_lock_conflict_is_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+        $staleTimestamp = $record->updated_at->toIso8601String();
+
+        // 模拟并发：另一个请求已把记录更新到更晚的时间。
+        $record->forceFill(['updated_at' => $record->updated_at->copy()->addMinute()])->saveQuietly();
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        $this->expectException(ToolRejection::class);
+        $this->expectExceptionMessage('记录已被他人修改，请重新读取后再试。');
+
+        $this->invokeExecute($update, new McpRequest([
+            'id' => $record->getKey(),
+            'title' => '新标题',
+            'expected_updated_at' => $staleTimestamp,
+        ]));
+    }
+
+    // ---------------------------------------------------------------------
+    // 载荷安全：字段白名单 / 敏感 / 关系 / 越界脏字段
+    // ---------------------------------------------------------------------
+
+    public function test_payload_rejects_unsafe_relationship_and_unknown_fields(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        $cases = [
+            ['secret', '字段 [secret] 需在后台表单中修改。'],
+            ['category_id', '字段 [category_id] 需在后台表单中修改。'],
+            ['attachment', '字段 [attachment] 需在后台表单中修改。'],
+            ['not_fillable', '字段 [not_fillable] 需在后台表单中修改。'],
+            ['totally_unknown', '字段 [totally_unknown] 不在可写白名单内。'],
+        ];
+
+        foreach ($cases as [$field, $expected]) {
+            try {
+                $this->invokeExecute($create, new McpRequest(['title' => 't', 'status' => 'draft', $field => 'x']));
+                $this->fail("字段 {$field} 本应被拒绝，但没有抛异常。");
+            } catch (ToolRejection $e) {
+                $this->assertSame($expected, $e->getMessage(), "字段 {$field} 的拒绝文案不符。");
+            }
+        }
+
+        // 全部被拒绝，库里不应有任何记录。
+        $this->assertSame(0, WritableItem::query()->count());
+    }
+
+    public function test_dirty_field_outside_whitelist_aborts_the_whole_write(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        try {
+            // 修改器会把 hidden 的 secret 也带进 attributes → 越界脏字段
+            $this->invokeExecute($create, new McpRequest([
+                'title' => 't',
+                'body' => '__escape__',
+                'status' => 'draft',
+            ]));
+            $this->fail('越界脏字段本应整笔回滚，但没有抛异常。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('字段 [secret] 不在可写白名单内。', $e->getMessage());
+        }
+
+        // 整笔回滚：没有写入任何记录。
+        $this->assertSame(0, WritableItem::query()->count());
+    }
+
+    // ---------------------------------------------------------------------
+    // 聊天侧审批文案（describe / preview）
+    // ---------------------------------------------------------------------
+
+    public function test_chat_describe_and_preview_describe_the_write(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+        $update = $this->toolByName($slug.'_update');
+
+        // 聊天侧的审批预览运行在已登录用户上下文：需要认证用户 + 面板 + view/update 权限。
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        $createDescription = $create->describe(['title' => '标题A', 'status' => 'draft']);
+        $this->assertStringContainsString('新建', $createDescription);
+        $this->assertStringContainsString('标题=标题A', $createDescription);
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+        $updateDescription = $update->describe(['id' => $record->getKey(), 'title' => '新标题']);
+        $this->assertStringContainsString('修改', $updateDescription);
+        $this->assertStringContainsString('#'.$record->getKey(), $updateDescription);
+        $this->assertStringContainsString('标题=新标题', $updateDescription);
+
+        $preview = $update->preview(['id' => $record->getKey(), 'title' => '新标题']);
+        $this->assertNotEmpty($preview);
+        $first = $preview[0];
+        $this->assertSame('标题', $first['label']);
+        $this->assertSame('旧标题', $first['before']);
+        $this->assertSame('新标题', $first['after']);
+    }
+
+    // ---------------------------------------------------------------------
+    // MCP：逐工具授权（require_explicit_scope）
+    // ---------------------------------------------------------------------
+
+    public function test_mcp_write_tools_require_explicit_tool_scope(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $createName = $slug.'_create';
+        $updateName = $slug.'_update';
+        $listName = $slug.'_list';
+
+        $user = $this->actor();
+
+        // 宽令牌（无 tool: 逐工具范围）：写工具一律不列出，只读工具照常。
+        $broad = $user->createToken('broad', ['write', 'read'])->plainTextToken;
+        $broadNames = $this->mcpToolNames($this->listMcpTools($broad));
+        $this->assertContains($listName, $broadNames);
+        $this->assertNotContains($createName, $broadNames);
+        $this->assertNotContains($updateName, $broadNames);
+
+        // 点名 create 的令牌：只列出 create，不列出 update。
+        $scoped = $user->createToken('scoped', ['write', 'read', 'tool:'.$createName])->plainTextToken;
+        $scopedNames = $this->mcpToolNames($this->listMcpTools($scoped));
+        $this->assertContains($createName, $scopedNames);
+        $this->assertNotContains($updateName, $scopedNames);
+
+        // 点名后可实际写入。
+        $response = $this->callMcpTool($scoped, $createName, [
+            'title' => 'MCP 写入',
+            'status' => 'live',
+        ]);
+        $response->assertOk();
+        $payload = json_decode((string) $response->json('result.content.0.text'), true);
+        $this->assertIsArray($payload);
+        $this->assertSame('MCP 写入', $payload['record']['title']);
+        $this->assertSame(1, WritableItem::query()->where('title', 'MCP 写入')->count());
+    }
+
+    // ---------------------------------------------------------------------
+    // 复审四项必改的回归
+    // ---------------------------------------------------------------------
+
+    public function test_writable_set_excludes_disabled_and_non_visible_fields(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create')->toArray();
+        $props = $create['inputSchema']['properties'];
+
+        // 可见列 + fillable + 安全组件的字段应可写。
+        foreach (['title', 'body', 'quantity', 'is_active', 'status', 'sku'] as $field) {
+            $this->assertArrayHasKey($field, $props, "字段 {$field} 本应可写。");
+        }
+
+        // disabled 组件（locked）即便可见列 + fillable 也不可写。
+        // hidden / 关系 Select / FileUpload / 非 fillable 一律排除。
+        foreach (['locked', 'secret', 'category_id', 'attachment', 'not_fillable'] as $field) {
+            $this->assertArrayNotHasKey($field, $props, "字段 {$field} 本不应可写。");
+        }
+    }
+
+    public function test_write_fields_narrowing_limits_writable_set(): void
+    {
+        config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields' => ['title']]);
+        ResourceToolRegistry::flush();
+
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $props = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'];
+
+        $this->assertArrayHasKey('title', $props);
+        $this->assertArrayNotHasKey('body', $props);
+        $this->assertArrayNotHasKey('quantity', $props);
+        $this->assertArrayNotHasKey('status', $props);
+        $this->assertArrayNotHasKey('sku', $props);
+    }
+
+    public function test_write_fields_include_extends_writable_set_without_visible_column(): void
+    {
+        // 无 write_fields_include：slug 只在表单上、不在可见列，默认进不了可写白名单。
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $defaultProps = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'];
+        $this->assertArrayNotHasKey('slug', $defaultProps, '未显式点名的 slug 不应进白名单。');
+
+        // 显式点名：slug 是模型真实列 + fillable + 安全表单字段，仅因缺表格列而被排除，应被纳入。
+        config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields_include' => ['slug']]);
+        ResourceToolRegistry::flush();
+
+        $create = $this->toolByName($slug.'_create');
+        $props = $create->toArray()['inputSchema']['properties'];
+        $this->assertArrayHasKey('slug', $props);
+        // 其余默认可写字段保持不变（可见列门槛的放宽不得外溢）。
+        foreach (['title', 'body', 'status'] as $field) {
+            $this->assertArrayHasKey($field, $props);
+        }
+
+        $this->actingAs($this->actor(), 'web');
+        $result = $this->invokeExecute($create, new McpRequest([
+            'slug' => 'hello-world',
+            'title' => '你好',
+            'status' => 'draft',
+        ]));
+        // 回显 record 只含表格可见列；slug 不在其中，但必须已落库。
+        $this->assertSame('你好', $result['record']['title']);
+        $this->assertSame('hello-world', WritableItem::query()->findOrFail($result['id'])->slug);
+    }
+
+    public function test_write_fields_include_skips_relations_and_non_columns(): void
+    {
+        // 关联名/不存在的列即使被点名也绝不放行（fail-closed）。
+        config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields_include' => ['not_fillable', 'ghost_column']]);
+        ResourceToolRegistry::flush();
+
+        $props = $this->toolByName(
+            ResourceToolRegistry::toolNamePrefix(WritableTestResource::class).'_create',
+        )->toArray()['inputSchema']['properties'];
+
+        $this->assertArrayNotHasKey('not_fillable', $props);
+        $this->assertArrayNotHasKey('ghost_column', $props);
+    }
+
+    public function test_write_fields_include_uses_the_resource_query_connection_for_schema(): void
+    {
+        // 资源查询经 getEloquentQuery() 使用独立连接（与模型默认连接不同），真实列判定必须用该连接。
+        // 用临时文件 SQLite，避免 :memory: 在连接重建后变成新空库（表不可见）。
+        $file = sys_get_temp_dir().'/cmf-agent-conn-'.bin2hex(random_bytes(6)).'.sqlite';
+        touch($file);
+
+        $connection = 'writable_column_check';
+        config(['database.connections.'.$connection => [
+            'driver' => 'sqlite',
+            'database' => $file,
+            'prefix' => '',
+        ]]);
+
+        Schema::connection($connection)->create('writable_items', function (Blueprint $table): void {
+            $table->id();
+            // 注意：不建 slug —— 默认连接上才有 slug；写入连接独有的只有 alt_only。
+            $table->string('alt_only')->nullable();
+        });
+
+        $candidates = ['alt_only', 'slug', 'body.detail', 'display_name', 'category'];
+        config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields_include' => $candidates]);
+        WritableTestResource::$queryConnectionOverride = $connection;
+        ResourceToolRegistry::flush();
+
+        try {
+            $model = new WritableItem();
+            $this->assertNotSame($connection, $model->getConnection()->getName(), '模型默认连接必须与资源查询连接不同。');
+            $this->assertFalse($model->getConnection()->getSchemaBuilder()->hasColumn($model->getTable(), 'alt_only'), '默认连接上不应有 alt_only。');
+            $this->assertSame($candidates, array_values(array_intersect($candidates, $model->getFillable())), '候选字段都应在 fillable 里，避免被 fillable 规则提前排除。');
+
+            $prefix = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+            foreach (['create' => 'create', 'update' => 'edit'] as $tool => $operation) {
+                $safeFields = FormFieldInspector::safeFields(WritableTestResource::class, $operation);
+                foreach ($candidates as $field) {
+                    $this->assertTrue($safeFields[$field]['rules_ok'] ?? false, "{$field} 必须通过表单检查（证明真实列过滤是唯一拦截点）。");
+                }
+
+                $properties = (array) $this->toolByName($prefix.'_'.$tool)->toArray()['inputSchema']['properties'];
+                // 只有写入连接独有的真实列 alt_only 放行；默认连接独有的 slug 不放行；
+                // body.detail（点路径）、display_name（访问器）、category（关联）一律不放行。
+                $this->assertSame(['alt_only'], array_values(array_intersect($candidates, array_keys($properties))), $tool);
+            }
+        } finally {
+            WritableTestResource::$queryConnectionOverride = null;
+            DB::purge($connection);
+            @unlink($file);
+        }
+    }
+
+    public function test_create_non_constraint_database_error_is_rethrown_not_masked(): void
+    {
+        // 在独立连接上造一张正常的 writable_items，再让 insert 抛出非约束（HY000 类）数据库错误。
+        $file = sys_get_temp_dir().'/cmf-agent-broken-'.bin2hex(random_bytes(6)).'.sqlite';
+        touch($file);
+        config(['database.connections.writable_broken' => [
+            'driver' => 'sqlite',
+            'database' => $file,
+            'prefix' => '',
+        ]]);
+        DB::purge('writable_broken');
+
+        Schema::connection('writable_broken')->create('writable_items', function (Blueprint $table): void {
+            $table->id();
+            $table->string('slug')->nullable();
+            $table->string('title')->nullable();
+            $table->string('status')->nullable();
+            $table->timestamps();
+        });
+
+        WritableItem::$connectionOverride = 'writable_broken';
+
+        try {
+            $create = $this->toolByName(ResourceToolRegistry::toolNamePrefix(WritableTestResource::class).'_create');
+            $this->actingAs($this->actor(), 'web');
+
+            $thrown = false;
+            DB::connection('writable_broken')->listen(static function ($query) use (&$thrown): void {
+                if (! $thrown && str_starts_with(strtolower(ltrim($query->sql)), 'insert into')) {
+                    $thrown = true;
+                    throw new \Illuminate\Database\QueryException(
+                        'writable_broken', $query->sql, $query->bindings, new \PDOException('simulated non-constraint failure'),
+                    );
+                }
+            });
+
+            try {
+                $this->invokeExecute($create, new McpRequest(['title' => '连接故障', 'status' => 'draft']));
+                $this->fail('非约束数据库错误本应原样抛出 QueryException。');
+            } catch (\Illuminate\Database\QueryException $e) {
+                $this->assertStringNotContainsString('数据库约束拒绝写入', $e->getMessage());
+            }
+
+            $this->assertTrue($thrown, '测试注入的数据库错误确实发生了。');
+        } finally {
+            WritableItem::$connectionOverride = null;
+            DB::purge('writable_broken');
+            @unlink($file);
+        }
+    }
+
+    public function test_create_missing_required_slug_fails_validation_before_database(): void
+    {
+        // slug 已进白名单：缺 slug 先被 Validator 的 required 规则拦截，绝不落库触发 NOT NULL 异常。
+        config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields_include' => ['slug']]);
+        ResourceToolRegistry::flush();
+
+        $create = $this->toolByName(ResourceToolRegistry::toolNamePrefix(WritableTestResource::class).'_create');
+        $this->actingAs($this->actor(), 'web');
+
+        try {
+            $this->invokeExecute($create, new McpRequest(['title' => '缺 slug']));
+            $this->fail('缺少 required slug 本应被校验拒绝。');
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->assertArrayHasKey('slug', $e->errors());
+        }
+
+        $this->assertSame(0, WritableItem::query()->count());
+    }
+
+    public function test_create_database_constraint_violation_yields_diagnosable_rejection(): void
+    {
+        // 表单规则放行但 DB 唯一约束拒绝（title 无 unique 规则）：
+        // QueryException 必须收敛成可诊断拒绝，而不是冒成「工具执行失败。」。
+        Schema::table('writable_items', static function (Blueprint $table): void {
+            $table->unique('title');
+        });
+
+        $create = $this->toolByName(ResourceToolRegistry::toolNamePrefix(WritableTestResource::class).'_create');
+        $this->actingAs($this->actor(), 'web');
+
+        $this->invokeExecute($create, new McpRequest(['title' => '重复标题', 'status' => 'draft']));
+
+        try {
+            $this->invokeExecute($create, new McpRequest(['title' => '重复标题', 'status' => 'draft']));
+            $this->fail('重复 title 本应触发数据库约束拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('保存失败：数据库约束拒绝写入，请检查必填字段与唯一性约束。', $e->getMessage());
+        }
+
+        $this->assertSame(1, WritableItem::query()->count());
+    }
+
+    public function test_server_side_type_and_length_are_enforced(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        // 类型：quantity 必须是数值。
+        try {
+            $this->invokeExecute($create, new McpRequest(['title' => 't', 'status' => 'draft', 'quantity' => 'not-an-int']));
+            $this->fail('非数值的 quantity 本应校验失败。');
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->assertArrayHasKey('quantity', $e->errors());
+        }
+
+        // 长度：title 超过 255。
+        try {
+            $this->invokeExecute($create, new McpRequest(['title' => str_repeat('a', 300), 'status' => 'draft']));
+            $this->fail('超长 title 本应校验失败。');
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->assertArrayHasKey('title', $e->errors());
+        }
+
+        // 校验失败不落库。
+        $this->assertSame(0, WritableItem::query()->count());
+    }
+
+    public function test_unique_rule_ignores_current_record_on_update(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $a = $this->makeRecord(['title' => 'A', 'sku' => 'SKU-A']);
+        $this->makeRecord(['title' => 'B', 'sku' => 'SKU-B']);
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        // 更新记录 A、sku 保持自身值：unique(ignoreRecord) 应忽略当前记录。
+        $result = $this->invokeExecute($update, new McpRequest([
+            'id' => $a->getKey(),
+            'sku' => 'SKU-A',
+            'title' => 'A2',
+        ]));
+        $this->assertSame('SKU-A', $result['record']['sku']);
+        $this->assertSame('A2', $a->fresh()->title);
+
+        // 改成被 B 占用的 sku：应校验失败。
+        try {
+            $this->invokeExecute($update, new McpRequest(['id' => $a->getKey(), 'sku' => 'SKU-B']));
+            $this->fail('重复 sku 本应校验失败。');
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->assertArrayHasKey('sku', $e->errors());
+        }
+    }
+
+    public function test_preview_hides_old_value_without_view_permission(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+
+        $user = $this->actor(view: false);
+        $this->actingAs($user, 'web');
+
+        // 无 view 权限：预览不得读取/回显旧值。
+        $this->assertSame([], $update->preview(['id' => $record->getKey(), 'title' => '新标题']));
+        $this->assertSame('旧标题', $record->fresh()->title);
+    }
+
+    public function test_create_response_omits_record_without_view_permission(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $user = $this->actor(view: false);
+        $this->actingAs($user, 'web');
+
+        $result = $this->invokeExecute($create, new McpRequest(['title' => '新记录', 'status' => 'draft']));
+
+        // 记录已写库，但无 view 权限时响应不投影详情；顶层 id 仍按可见性规则给出。
+        $this->assertSame(1, WritableItem::query()->where('title', '新记录')->count());
+        $this->assertIsInt($result['id']);
+        $this->assertNull($result['record']);
+    }
+
+    public function test_invalid_expected_updated_at_is_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+
+        $user = $this->actor();
+        $this->actingAs($user, 'web');
+
+        $this->expectException(ToolRejection::class);
+        $this->expectExceptionMessage('并发条件 expected_updated_at 不是合法时间戳。');
+
+        $this->invokeExecute($update, new McpRequest([
+            'id' => $record->getKey(),
+            'title' => 'x',
+            'expected_updated_at' => 'not-a-timestamp',
+        ]));
+    }
+
+    // ---------------------------------------------------------------------
+    // 第三次返修：4 项必改的回归
+    // ---------------------------------------------------------------------
+
+    public function test_update_form_resolves_edit_context_disables_edit_only_field(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+
+        $createProps = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'];
+        $updateProps = $this->toolByName($slug.'_update')->toArray()['inputSchema']['properties'];
+
+        // create 走 create 上下文：disabledOn('edit') 未生效 → 可写。
+        $this->assertArrayHasKey('edit_locked', $createProps);
+        // update 走 Filament 的 'edit' 上下文：disabledOn('edit') 生效 → 排除。
+        $this->assertArrayNotHasKey('edit_locked', $updateProps);
+    }
+
+    public function test_select_rejects_value_outside_declared_options(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $this->actingAs($this->actor(), 'web');
+
+        try {
+            $this->invokeExecute($create, new McpRequest(['title' => 't', 'status' => 'bogus']));
+            $this->fail('不在候选项内的 status 本应校验失败。');
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->assertArrayHasKey('status', $e->errors());
+        }
+
+        $this->assertSame(0, WritableItem::query()->count());
+    }
+
+    public function test_unresolvable_select_field_is_excluded_and_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $props = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'];
+
+        // 候选值无法解析的单选字段：fail-closed 排除，不进可写白名单。
+        $this->assertArrayNotHasKey('dyn_status', $props);
+
+        $this->actingAs($this->actor(), 'web');
+
+        try {
+            $this->invokeExecute($create = $this->toolByName($slug.'_create'), new McpRequest([
+                'title' => 't',
+                'status' => 'draft',
+                'dyn_status' => 'x',
+            ]));
+            $this->fail('不可解析候选的单选字段本应被拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('字段 [dyn_status] 需在后台表单中修改。', $e->getMessage());
+        }
+    }
+
+    public function test_create_response_hidden_by_scoped_query_omits_record(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $this->actingAs($this->actor(), 'web');
+
+        WritableItem::$hideHiddenTitle = true;
+
+        try {
+            $result = $this->invokeExecute($create, new McpRequest(['title' => '__hidden__', 'status' => 'draft']));
+        } finally {
+            WritableItem::$hideHiddenTitle = false;
+        }
+
+        // 记录已落库，但资源查询范围内查不到 → 只回写入状态，不回显 record。
+        $this->assertSame(1, WritableItem::withoutGlobalScopes()->where('title', '__hidden__')->count());
+        $this->assertIsInt($result['id']);
+        $this->assertTrue($result['saved']);
+        $this->assertArrayNotHasKey('record', $result);
+    }
+
+    public function test_update_response_hidden_by_scoped_query_omits_after(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+
+        $this->actingAs($this->actor(), 'web');
+
+        WritableItem::$hideHiddenTitle = true;
+
+        try {
+            $result = $this->invokeExecute($update, new McpRequest([
+                'id' => $record->getKey(),
+                'title' => '__hidden__',
+            ]));
+        } finally {
+            WritableItem::$hideHiddenTitle = false;
+        }
+
+        // 更新已落库（用无 scope 查询确认），但写后记录不在资源查询范围：
+        // 不回显 record，也不泄露 changed.after（仅保留 before / 写入状态）。
+        $this->assertSame('__hidden__', WritableItem::withoutGlobalScopes()->find($record->getKey())->title);
+        $this->assertTrue($result['saved']);
+        $this->assertArrayNotHasKey('record', $result);
+        $this->assertArrayHasKey('changed', $result);
+        $this->assertArrayHasKey('before', $result['changed']['title']);
+        $this->assertArrayNotHasKey('after', $result['changed']['title']);
+    }
+
+    public function test_empty_visible_columns_yield_zero_writable_fields(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+
+        WritableTestResource::$breakTable = true;
+        ResourceToolRegistry::flush();
+
+        try {
+            $props = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'] ?? [];
+        } finally {
+            WritableTestResource::$breakTable = false;
+            ResourceToolRegistry::flush();
+        }
+
+        // 可见列无法初始化 → 零可写字段（绝不退回全量字段）。
+        $this->assertCount(0, (array) $props);
+    }
+
+    public function test_update_uses_isolated_model_connection_for_lock_and_save(): void
+    {
+        // 把一个独立的 sqlite :memory: 连接配成“资源模型使用的连接”，验证事务/行锁/保存都落在该连接。
+        config(['database.connections.writable_alt' => [
+            'driver' => 'sqlite',
+            'database' => ':memory:',
+            'prefix' => '',
+            'foreign_key_constraints' => true,
+        ]]);
+        DB::purge('writable_alt');
+
+        Schema::connection('writable_alt')->create('writable_items', function (Blueprint $table): void {
+            $table->id();
+            $table->string('slug')->nullable();
+            $table->string('title')->nullable();
+            $table->text('body')->nullable();
+            $table->integer('quantity')->nullable();
+            $table->boolean('is_active')->nullable();
+            $table->string('secret')->nullable();
+            $table->string('status')->nullable();
+            $table->string('sku')->nullable();
+            $table->string('locked')->nullable();
+            $table->string('edit_locked')->nullable();
+            $table->string('dyn_status')->nullable();
+            $table->timestamps();
+        });
+
+        // 并发版本表也建在该独立连接上（写工具的版本读写与记录同一连接、同一事务）。
+        Schema::connection('writable_alt')->create('cmf_agent_write_versions', function (Blueprint $table): void {
+            $table->id();
+            $table->string('resource', 191);
+            $table->string('record_key', 191);
+            $table->unsignedBigInteger('version')->default(0);
+            $table->unique(['resource', 'record_key']);
+        });
+
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        WritableItem::$connectionOverride = 'writable_alt';
+
+        try {
+            $record = WritableItem::query()->create(['slug' => 'old-alt', 'title' => '旧', 'status' => 'draft']);
+            $this->assertSame('writable_alt', $record->getConnectionName());
+
+            $this->actingAs($this->actor(), 'web');
+
+            $result = $this->invokeExecute($update, new McpRequest([
+                'id' => $record->getKey(),
+                'title' => '新',
+            ]));
+
+            $this->assertSame('新', $result['changed']['title']['after']);
+
+            $alt = DB::connection('writable_alt')->table('writable_items')->where('id', $record->getKey())->first();
+            $this->assertNotNull($alt);
+            $this->assertSame('新', $alt->title);
+
+            // 默认连接上的同名表不应有该记录：证明写入发生在独立连接。
+            $default = (string) config('database.default');
+            $this->assertSame(0, DB::connection($default)->table('writable_items')->where('id', $record->getKey())->count());
+        } finally {
+            WritableItem::$connectionOverride = null;
+            DB::purge('writable_alt');
+        }
+    }
+
+    public function test_expected_updated_at_non_string_is_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+        $this->actingAs($this->actor(), 'web');
+
+        try {
+            $this->invokeExecute($update, new McpRequest([
+                'id' => $record->getKey(),
+                'title' => 'x',
+                'expected_updated_at' => ['2025-01-01T00:00:00+00:00'],
+            ]));
+            $this->fail('数组形式的 expected_updated_at 本应被拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('并发条件 expected_updated_at 必须是合法的 ISO 8601 时间戳。', $e->getMessage());
+        }
+
+        // 非 ISO 的字符串同样拒绝。
+        try {
+            $this->invokeExecute($update, new McpRequest([
+                'id' => $record->getKey(),
+                'title' => 'x',
+                'expected_updated_at' => 'tomorrow',
+            ]));
+            $this->fail('非 ISO 的 expected_updated_at 本应被拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('并发条件 expected_updated_at 不是合法时间戳。', $e->getMessage());
+        }
+    }
+
+    public function test_oversized_numeric_id_is_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+        $this->actingAs($this->actor(), 'web');
+
+        try {
+            $this->invokeExecute($update, new McpRequest([
+                'id' => '999999999999999999999999',
+                'title' => 'x',
+            ]));
+            $this->fail('超出 int 范围的纯数字主键字符串本应被拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('参数 id 必须是正整数。', $e->getMessage());
+        }
+
+        $this->assertSame('旧标题', WritableItem::query()->find($record->getKey())->title);
+    }
+
+    // ---------------------------------------------------------------------
+    // 第四次返修：3 项边界正确性回归
+    // ---------------------------------------------------------------------
+
+    public function test_update_after_hidden_when_view_revoked_by_post_write_state(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+
+        $user = $this->actor();
+        // 更新前记录可见；更新后标题变为 '__deny__' 时，Policy 拒绝查看。
+        Gate::define('view', static fn (TestUser $u, mixed $target = null): bool
+            => ! ($target instanceof WritableItem && $target->title === '__deny__'));
+        $this->actingAs($user, 'web');
+
+        $result = $this->invokeExecute($update, new McpRequest([
+            'id' => $record->getKey(),
+            'title' => '__deny__',
+        ]));
+
+        // 更新已落库（记录仍在资源查询范围内）。
+        $this->assertSame('__deny__', WritableItem::query()->find($record->getKey())->title);
+        // 写后 view 被拒：不回显 record，也不泄露 changed.after（仅保留 before）。
+        $this->assertNull($result['record']);
+        $this->assertArrayHasKey('changed', $result);
+        $this->assertArrayHasKey('before', $result['changed']['title']);
+        $this->assertArrayNotHasKey('after', $result['changed']['title']);
+    }
+
+    public function test_optional_select_blank_value_is_normalized_to_null(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $this->actingAs($this->actor(), 'web');
+
+        foreach (['', '   '] as $blank) {
+            $result = $this->invokeExecute($create, new McpRequest([
+                'title' => '空白单选',
+                'status' => 'draft',
+                'opt_status' => $blank,
+            ]));
+
+            $row = WritableItem::query()->findOrFail($result['id']);
+            // 可选单选空白串/纯空白按契约归一为 null，不落库为空白、也不报错。
+            $this->assertNull($row->opt_status);
+        }
+    }
+
+    public function test_required_select_blank_value_is_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $this->actingAs($this->actor(), 'web');
+
+        try {
+            $this->invokeExecute($create, new McpRequest([
+                'title' => '必填单选空白',
+                'status' => '   ',
+            ]));
+            $this->fail('必填单选空白值本应被拒绝。');
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            $this->assertArrayHasKey('status', $e->errors());
+        }
+
+        $this->assertSame(0, WritableItem::query()->count());
+    }
+
+    public function test_expected_updated_at_blank_or_nonexistent_date_is_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+
+        $record = $this->makeRecord(['title' => '旧标题']);
+        $this->actingAs($this->actor(), 'web');
+
+        // 空串 / 纯空白：绝不退化成“无并发条件”，直接拒绝。
+        foreach (['', '   '] as $blank) {
+            try {
+                $this->invokeExecute($update, new McpRequest([
+                    'id' => $record->getKey(),
+                    'title' => 'x',
+                    'expected_updated_at' => $blank,
+                ]));
+                $this->fail('空白 expected_updated_at 本应被拒绝。');
+            } catch (ToolRejection $e) {
+                $this->assertSame('并发条件 expected_updated_at 必须是合法的 ISO 8601 时间戳。', $e->getMessage());
+            }
+        }
+
+        // 形状合法但日历不存在的日期（PHP 会归一化成 3 月 2 日）必须拒绝。
+        try {
+            $this->invokeExecute($update, new McpRequest([
+                'id' => $record->getKey(),
+                'title' => 'x',
+                'expected_updated_at' => '2026-02-30T12:00:00Z',
+            ]));
+            $this->fail('不存在的日期本应被拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('并发条件 expected_updated_at 不是合法时间戳。', $e->getMessage());
+        }
+
+        // 记录未被修改。
+        $this->assertSame('旧标题', WritableItem::query()->find($record->getKey())->title);
+    }
+
+    // ---------------------------------------------------------------------
+    // 第五次返修：验收 3 项正确性回归
+    // ---------------------------------------------------------------------
+
+    public function test_same_second_updates_with_same_expected_version_conflict(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+        $get = $this->toolByName($slug.'_get');
+
+        // 固定时钟到同一秒：两次写入都发生在 2026-12-03T09:40:00Z。
+        Carbon::setTestNow(Carbon::parse('2026-12-03T09:40:00Z'));
+
+        try {
+            $record = $this->makeRecord(['title' => '初始']);
+            $this->actingAs($this->actor(), 'web');
+
+            // makeRecord 直接写库（未经写工具），并发版本初始为 0。
+            $version = $this->invokeExecute($get, new McpRequest(['id' => $record->getKey()]))['version'];
+            $this->assertSame(0, $version);
+
+            // 第一次：用当前版本作为并发令牌，成功落库 first。
+            $first = $this->invokeExecute($update, new McpRequest([
+                'id' => $record->getKey(),
+                'title' => 'first change',
+                'expected_version' => $version,
+            ]));
+
+            $this->assertSame('first change', WritableItem::query()->find($record->getKey())->title);
+            // 版本严格 +1；updated_at 保持真实时间（固定时钟下即 09:40:00），绝不写入未来。
+            $this->assertSame($version + 1, $first['version']);
+            $this->assertSame('2026-12-03T09:40:00+00:00', WritableItem::query()->find($record->getKey())->updated_at->toIso8601String());
+
+            // 第二次：同一秒内、仍用同一个（已过期的）版本 → 必须冲突拒绝，不得覆盖。
+            try {
+                $this->invokeExecute($update, new McpRequest([
+                    'id' => $record->getKey(),
+                    'title' => 'second change',
+                    'expected_version' => $version,
+                ]));
+                $this->fail('同一秒内用旧版本令牌重复更新，本应冲突拒绝。');
+            } catch (ToolRejection $e) {
+                $this->assertSame('记录已被他人修改，请重新读取后再试。', $e->getMessage());
+            }
+
+            $this->assertSame('first change', WritableItem::query()->find($record->getKey())->title);
+            $this->assertSame($version + 1, $this->invokeExecute($get, new McpRequest(['id' => $record->getKey()]))['version']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_consecutive_updates_keep_updated_at_real_and_version_increments(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+        $get = $this->toolByName($slug.'_get');
+
+        Carbon::setTestNow(Carbon::parse('2026-12-03T09:40:00Z'));
+
+        try {
+            $record = $this->makeRecord(['title' => 'c0']);
+            $this->actingAs($this->actor(), 'web');
+
+            $version = 0; // makeRecord 直接写库，版本从 0 起
+
+            for ($i = 1; $i <= 3; $i++) {
+                $result = $this->invokeExecute($update, new McpRequest([
+                    'id' => $record->getKey(),
+                    'title' => 'c'.$i,
+                    'expected_version' => $version,
+                ]));
+
+                $version++;
+                $this->assertSame($version, $result['version']);
+
+                $row = WritableItem::query()->find($record->getKey());
+                // updated_at 始终等于真实应用时钟（固定 09:40:00），不写入未来、不随连续写入漂移。
+                $this->assertSame('2026-12-03T09:40:00+00:00', $row->updated_at->toIso8601String());
+                $this->assertLessThanOrEqual(Carbon::now()->timestamp, $row->updated_at->timestamp);
+            }
+
+            // 应用时钟前进到 09:40:05 后再更新：updated_at 跟随真实时间，版本继续 +1。
+            Carbon::setTestNow(Carbon::parse('2026-12-03T09:40:05Z'));
+
+            $result = $this->invokeExecute($update, new McpRequest([
+                'id' => $record->getKey(),
+                'title' => 'c-late',
+                'expected_version' => $version,
+            ]));
+
+            $this->assertSame($version + 1, $result['version']);
+            $this->assertSame('2026-12-03T09:40:05+00:00', WritableItem::query()->find($record->getKey())->updated_at->toIso8601String());
+            $this->assertSame($version + 1, $this->invokeExecute($get, new McpRequest(['id' => $record->getKey()]))['version']);
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_update_with_only_id_is_noop_and_does_not_touch_version_or_updated_at(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $update = $this->toolByName($slug.'_update');
+        $get = $this->toolByName($slug.'_get');
+
+        $record = $this->makeRecord(['title' => '保持']);
+
+        $beforeUpdatedAt = WritableItem::query()->find($record->getKey())->updated_at->toIso8601String();
+
+        $this->actingAs($this->actor(), 'web');
+
+        // 仅传 id（外加匹配的版本）：视为无字段变更 → 不保存、不推进版本、不改 updated_at。
+        $result = $this->invokeExecute($update, new McpRequest([
+            'id' => $record->getKey(),
+            'expected_version' => 0,
+        ]));
+
+        $this->assertSame([], $result['changed']);
+        $this->assertSame(0, $result['version']);
+
+        $after = WritableItem::query()->find($record->getKey());
+        $this->assertSame('保持', $after->title);
+        $this->assertSame($beforeUpdatedAt, $after->updated_at->toIso8601String());
+        $this->assertSame(0, $this->invokeExecute($get, new McpRequest(['id' => $record->getKey()]))['version']);
+    }
+
+    public function test_optional_numeric_blank_values_do_not_store_text_or_echo_wrong_value(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+
+        $this->actingAs($this->actor(), 'web');
+
+        foreach (['', '   '] as $blank) {
+            $result = $this->invokeExecute($create, new McpRequest([
+                'title' => '数值空白',
+                'status' => 'draft',
+                'quantity' => $blank,
+            ]));
+
+            $row = WritableItem::query()->findOrFail($result['id']);
+
+            // 非文本字段空白按可空契约归一为 null：数据库不得存空白文本，也不得回显成 0。
+            $this->assertNull($row->getRawOriginal('quantity'));
+            $this->assertNull($row->quantity);
+            $this->assertNull($result['record']['quantity'] ?? null);
+        }
+    }
+
+    public function test_empty_fillable_is_fail_closed_without_explicit_write_fields(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+
+        WritableItem::$emptyFillable = true;
+        ResourceToolRegistry::flush();
+
+        try {
+            // 空白名单（getFillable() === []，$guarded = []）：schema 不暴露任何可写字段。
+            $props = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'] ?? [];
+            $this->assertCount(0, (array) $props);
+
+            $this->actingAs($this->actor(), 'web');
+
+            // create 提交任何表单字段都被拒绝（fail-closed，绝不因 isFillable 放宽而落库）。
+            try {
+                $this->invokeExecute($this->toolByName($slug.'_create'), new McpRequest([
+                    'title' => '应被拒绝',
+                    'status' => 'draft',
+                ]));
+                $this->fail('空白名单下 create 本应被拒绝。');
+            } catch (ToolRejection $e) {
+                $this->assertSame('字段 [title] 需在后台表单中修改。', $e->getMessage());
+            }
+
+            // 空载荷 {} 也不得凭空创建空记录（acceptance 复验：零可写字段下 {} 曾被创建）。
+            try {
+                $this->invokeExecute($this->toolByName($slug.'_create'), new McpRequest([]));
+                $this->fail('空白名单下空载荷 create 本应被拒绝。');
+            } catch (ToolRejection $e) {
+                $this->assertSame('该资源没有可写字段，无法创建。', $e->getMessage());
+            }
+
+            $this->assertSame(0, WritableItem::query()->count());
+        } finally {
+            WritableItem::$emptyFillable = false;
+            ResourceToolRegistry::flush();
+        }
+    }
+
+    public function test_empty_fillable_with_write_fields_allows_only_whitelist(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+
+        WritableItem::$emptyFillable = true;
+        config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields' => ['title']]);
+        ResourceToolRegistry::flush();
+
+        try {
+            $props = $this->toolByName($slug.'_create')->toArray()['inputSchema']['properties'] ?? [];
+            $this->assertArrayHasKey('title', $props);
+            foreach (['body', 'quantity', 'status', 'sku', 'is_active'] as $field) {
+                $this->assertArrayNotHasKey($field, $props, "空白名单下非白名单字段 {$field} 不应可写。");
+            }
+
+            $this->actingAs($this->actor(), 'web');
+
+            // 白名单内字段可写。
+            $result = $this->invokeExecute($this->toolByName($slug.'_create'), new McpRequest([
+                'title' => '白名单写入',
+            ]));
+            $this->assertSame('白名单写入', WritableItem::query()->findOrFail($result['id'])->title);
+
+            // 白名单外字段一律拒绝（即使 $guarded = [] 让 isFillable 为真）。
+            try {
+                $this->invokeExecute($this->toolByName($slug.'_create'), new McpRequest([
+                    'title' => 'x',
+                    'status' => 'draft',
+                ]));
+                $this->fail('空白名单下白名单外字段本应被拒绝。');
+            } catch (ToolRejection $e) {
+                $this->assertSame('字段 [status] 需在后台表单中修改。', $e->getMessage());
+            }
+        } finally {
+            WritableItem::$emptyFillable = false;
+            ResourceToolRegistry::flush();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 助手
+    // ---------------------------------------------------------------------
+
+    // ---------------------------------------------------------------------
+    // 第七次返修：一致性快照 / 版本字段回退 / 双条件校验 / 单一表名 / 诊断错误
+    // ---------------------------------------------------------------------
+
+    public function test_list_and_get_return_version_zero_for_untracked_records(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $record = $this->makeRecord(['title' => '无版本记录']);
+
+        $this->actingAs($this->actor(), 'web');
+
+        // 该记录未经写工具创建，版本表无对应行：list 与 get 都必须回退 version=0 且字段存在。
+        $listed = $this->invokeExecute($this->toolByName($slug.'_list'), new McpRequest([]));
+        $this->assertArrayHasKey('version', $listed['records'][0]);
+        $this->assertSame(0, $listed['records'][0]['version']);
+
+        $fetched = $this->invokeExecute($this->toolByName($slug.'_get'), new McpRequest(['id' => $record->getKey()]));
+        $this->assertSame(0, $fetched['version']);
+    }
+
+    public function test_get_reads_record_and_version_in_the_same_sql(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $record = $this->makeRecord(['title' => '快照']);
+
+        $this->actingAs($this->actor(), 'web');
+
+        $observed = [];
+        DB::listen(function ($query) use (&$observed): void {
+            if (str_contains($query->sql, \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)) {
+                $observed[] = ['connection' => $query->connectionName, 'sql' => $query->sql];
+            }
+        });
+
+        $payload = $this->invokeExecute($this->toolByName($slug.'_get'), new McpRequest(['id' => $record->getKey()]));
+
+        $this->assertArrayHasKey('version', $payload);
+        // 版本必须以“相关子查询”并入记录查询的同一条 SQL，绝不再单独发一次版本查询（否则可跨连接/跨快照）。
+        $this->assertCount(1, $observed, 'get 的版本必须并入记录查询的同一条 SQL');
+        $this->assertStringContainsString('from "writable_items"', $observed[0]['sql']);
+        $this->assertStringContainsString('cmf_agent_write_versions', $observed[0]['sql']);
+    }
+
+    public function test_list_reads_records_and_versions_in_the_same_sql(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $this->makeRecord(['title' => '快照A']);
+        $this->makeRecord(['title' => '快照B']);
+
+        $this->actingAs($this->actor(), 'web');
+
+        $observed = [];
+        DB::listen(function ($query) use (&$observed): void {
+            if (str_contains($query->sql, \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)) {
+                $observed[] = ['connection' => $query->connectionName, 'sql' => $query->sql];
+            }
+        });
+
+        $payload = $this->invokeExecute($this->toolByName($slug.'_list'), new McpRequest([]));
+
+        foreach ($payload['records'] as $row) {
+            $this->assertArrayHasKey('version', $row);
+        }
+        // 当页记录的版本必须并入同一条记录查询 SQL，不得单独发版本查询（避免跨语句/跨连接两次读）。
+        $this->assertCount(1, $observed, 'list 的版本必须并入当页记录查询的同一条 SQL');
+        $this->assertStringContainsString('writable_items', $observed[0]['sql']);
+    }
+
+    public function test_update_rejects_when_both_conditions_given_and_timestamp_stale(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+        $update = $this->toolByName($slug.'_update');
+
+        $this->actingAs($this->actor(), 'web');
+
+        $created = $this->invokeExecute($create, new McpRequest(['title' => '旧', 'status' => 'draft']));
+        $id = $created['id'];
+        $version = $created['version'];
+
+        $record = WritableItem::query()->findOrFail($id);
+        $staleTimestamp = $record->updated_at->toIso8601String();
+
+        // 模拟并发：只推进真实 updated_at（版本不变），使时间戳过期。
+        $record->forceFill(['updated_at' => $record->updated_at->copy()->addMinute()])->saveQuietly();
+
+        // 正确整数版本 + 过期时间戳：两个条件都必须校验，时间戳不通过 → 必须拒绝（不得因版本通过而忽略时间）。
+        try {
+            $this->invokeExecute($update, new McpRequest([
+                'id' => $id,
+                'title' => '新',
+                'expected_version' => $version,
+                'expected_updated_at' => $staleTimestamp,
+            ]));
+            $this->fail('版本正确但时间戳过期时本应拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertSame('记录已被他人修改，请重新读取后再试。', $e->getMessage());
+        }
+
+        $this->assertSame('旧', WritableItem::query()->find($id)->title);
+    }
+
+    public function test_update_succeeds_when_both_conditions_match(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+        $update = $this->toolByName($slug.'_update');
+
+        $this->actingAs($this->actor(), 'web');
+
+        $created = $this->invokeExecute($create, new McpRequest(['title' => '旧', 'status' => 'draft']));
+        $id = $created['id'];
+        $version = $created['version'];
+        $goodTimestamp = WritableItem::query()->findOrFail($id)->updated_at->toIso8601String();
+
+        $result = $this->invokeExecute($update, new McpRequest([
+            'id' => $id,
+            'title' => '新',
+            'expected_version' => $version,
+            'expected_updated_at' => $goodTimestamp,
+        ]));
+
+        $this->assertSame('新', $result['changed']['title']['after']);
+        $this->assertSame($version + 1, $result['version']);
+        $this->assertSame('新', WritableItem::query()->find($id)->title);
+    }
+
+    public function test_update_with_only_version_still_passes(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($slug.'_create');
+        $update = $this->toolByName($slug.'_update');
+
+        $this->actingAs($this->actor(), 'web');
+
+        $created = $this->invokeExecute($create, new McpRequest(['title' => '旧', 'status' => 'draft']));
+        $version = $created['version'];
+
+        $result = $this->invokeExecute($update, new McpRequest([
+            'id' => $created['id'],
+            'title' => '新',
+            'expected_version' => $version,
+        ]));
+
+        $this->assertSame('新', $result['changed']['title']['after']);
+        $this->assertSame($version + 1, $result['version']);
+    }
+
+    public function test_write_version_table_name_has_single_source(): void
+    {
+        // 表名单一来源：常量即迁移建的表，且不再有可配置版本表名。
+        $this->assertSame('cmf_agent_write_versions', \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE);
+        $this->assertTrue(Schema::hasTable(\Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE));
+        $this->assertNull(config('cmf-agent.resource_tools.write_tools.version_table'));
+    }
+
+    public function test_missing_version_table_fails_with_diagnosable_error(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $table = \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE;
+
+        $record = $this->makeRecord(['title' => '诊断']);
+        $this->actingAs($this->actor(), 'web');
+
+        Schema::dropIfExists($table);
+
+        try {
+            try {
+                $this->invokeExecute($this->toolByName($slug.'_get'), new McpRequest(['id' => $record->getKey()]));
+                $this->fail('版本表缺失时应 fail-closed 明确报错。');
+            } catch (ToolRejection $e) {
+                $this->assertStringContainsString('并发版本存储不可用', $e->getMessage());
+                $this->assertNotSame('工具执行失败。', $e->getMessage());
+            }
+        } finally {
+            if (! Schema::hasTable($table)) {
+                Schema::create($table, function (Blueprint $tbl): void {
+                    $tbl->id();
+                    $tbl->string('resource', 191);
+                    $tbl->string('record_key', 191);
+                    $tbl->unsignedBigInteger('version')->default(0);
+                    $tbl->unique(['resource', 'record_key']);
+                });
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 第七次返修：真实 /mcp 交错回归（一致性快照 + 拒绝过期令牌覆盖）
+    // ---------------------------------------------------------------------
+
+    public function test_mcp_list_and_get_agree_on_version_zero_for_untracked_record(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $this->makeRecord(['title' => 'MCP无版本']);
+
+        $user = $this->actor();
+        $token = $user->createToken('ro', ['read'])->plainTextToken;
+
+        // 旧记录（无版本行）经真实 /mcp：list 与 get 都必须输出 version=0，不得缺字段。
+        $listResp = $this->callMcpTool($token, $slug.'_list', []);
+        $listResp->assertOk();
+        $listPayload = json_decode((string) $listResp->json('result.content.0.text'), true);
+        $this->assertIsArray($listPayload);
+        $row = collect($listPayload['records'])->firstWhere('title', 'MCP无版本');
+        $this->assertNotNull($row, 'list 未返回目标记录');
+        $this->assertArrayHasKey('version', $row);
+        $this->assertSame(0, $row['version']);
+
+        $getResp = $this->callMcpTool($token, $slug.'_get', ['id' => $row['id']]);
+        $getResp->assertOk();
+        $getPayload = json_decode((string) $getResp->json('result.content.0.text'), true);
+        $this->assertIsArray($getPayload);
+        $this->assertSame(0, $getPayload['version']);
+    }
+
+    public function test_mcp_get_returns_consistent_snapshot_and_stale_version_update_is_rejected(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $createName = $slug.'_create';
+        $updateName = $slug.'_update';
+
+        $user = $this->actor();
+        $token = $user->createToken('rw', ['write', 'read', 'tool:'.$createName, 'tool:'.$updateName, 'tool:'.$slug.'_get'])->plainTextToken;
+
+        $createResp = $this->callMcpTool($token, $createName, ['title' => 'A', 'status' => 'draft']);
+        $createResp->assertOk();
+        $created = json_decode((string) $createResp->json('result.content.0.text'), true);
+        $this->assertIsArray($created);
+        $id = (int) $created['id'];
+        $v1 = (int) $created['version'];
+        $this->assertSame(1, $v1);
+
+        // 模拟第二连接已提交：直接改标题为 B 并把版本推进到 v1+1。
+        DB::transaction(function () use ($id, $v1): void {
+            WritableItem::query()->whereKey($id)->update(['title' => 'B']);
+            DB::table(\Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)
+                ->where('resource', WritableItem::class)
+                ->where('record_key', (string) $id)
+                ->update(['version' => $v1 + 1]);
+        });
+
+        // 真实 /mcp get：record 与 version 必须同属一个提交（B / v1+1），不能是旧记录 A + 新版本。
+        $getResp = $this->callMcpTool($token, $slug.'_get', ['id' => $id]);
+        $getResp->assertOk();
+        $got = json_decode((string) $getResp->json('result.content.0.text'), true);
+        $this->assertIsArray($got);
+        $this->assertSame('B', $got['record']['title']);
+        $this->assertSame($v1 + 1, $got['version']);
+
+        // 用过期版本 v1 通过 /mcp 尝试覆盖 → 必须拒绝，且第二连接提交的 B 不被覆盖。
+        $staleResp = $this->callMcpTool($token, $updateName, ['id' => $id, 'title' => 'C', 'expected_version' => $v1]);
+        $staleResp->assertOk();
+        $staleText = (string) $staleResp->json('result.content.0.text');
+        $this->assertStringContainsString('记录已被他人修改', $staleText);
+        $this->assertSame('B', WritableItem::query()->find($id)->title);
+    }
+
+    public function test_mcp_list_and_get_are_consistent_when_resource_query_uses_separate_wal_connection(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+        $getName = $slug.'_get';
+        $updateName = $slug.'_update';
+
+        // 两条独立连接指向同一个 SQLite WAL 库：资源查询走 wal_ro，模型“自身默认连接”走 wal_default。
+        // 旧实现里 list 的记录走资源查询连接、版本却从“新建模型”的默认连接读取 → 两条连接两次读，
+        // 可返回“旧记录 + 新版本”，用该令牌 update 覆盖并发提交。
+        $file = tempnam(sys_get_temp_dir(), 'cmf-wal-');
+        $this->assertNotFalse($file);
+
+        config([
+            'database.connections.writable_wal_ro' => [
+                'driver' => 'sqlite', 'database' => $file, 'prefix' => '',
+                'foreign_key_constraints' => true,
+            ],
+            'database.connections.writable_wal_default' => [
+                'driver' => 'sqlite', 'database' => $file, 'prefix' => '',
+                'foreign_key_constraints' => true,
+            ],
+        ]);
+        DB::purge('writable_wal_ro');
+        DB::purge('writable_wal_default');
+        DB::connection('writable_wal_default')->statement('PRAGMA journal_mode=WAL');
+
+        Schema::connection('writable_wal_default')->create('writable_items', function (Blueprint $table): void {
+            $table->id();
+            $table->string('title')->nullable();
+            $table->text('body')->nullable();
+            $table->integer('quantity')->nullable();
+            $table->boolean('is_active')->nullable();
+            $table->string('secret')->nullable();
+            $table->string('status')->nullable();
+            $table->string('opt_status')->nullable();
+            $table->string('sku')->nullable();
+            $table->string('locked')->nullable();
+            $table->string('edit_locked')->nullable();
+            $table->string('dyn_status')->nullable();
+            $table->timestamps();
+        });
+        Schema::connection('writable_wal_default')->create(\Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE, function (Blueprint $table): void {
+            $table->id();
+            $table->string('resource', 191);
+            $table->string('record_key', 191);
+            $table->unsignedBigInteger('version')->default(0);
+            $table->unique(['resource', 'record_key']);
+        });
+
+        $user = $this->actor();
+        $token = $user->createToken('wal', ['read', 'write', 'tool:'.$listName, 'tool:'.$getName, 'tool:'.$updateName])->plainTextToken;
+
+        $id = DB::connection('writable_wal_default')->table('writable_items')->insertGetId([
+            'title' => 'writer-race-list',
+            'status' => 'draft',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::connection('writable_wal_default')->table(\Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)->insert([
+            'resource' => WritableItem::class,
+            'record_key' => (string) $id,
+            'version' => 5,
+        ]);
+
+        WritableTestResource::$queryConnectionOverride = 'writable_wal_ro';
+        WritableItem::$connectionOverride = 'writable_wal_default';
+
+        try {
+            $observed = [];
+            DB::listen(function ($query) use (&$observed): void {
+                $observed[] = ['connection' => $query->connectionName, 'sql' => $query->sql];
+            });
+
+            $firstResp = $this->callMcpTool($token, $listName, []);
+            $firstResp->assertOk();
+            $firstPayload = json_decode((string) $firstResp->json('result.content.0.text'), true);
+            $this->assertIsArray($firstPayload);
+            $firstRow = collect($firstPayload['records'])->firstWhere('id', $id);
+            $this->assertNotNull($firstRow, 'list 未返回目标记录');
+            $this->assertSame('writer-race-list', $firstRow['title']);
+            $this->assertSame(5, $firstRow['version']);
+
+            // 单 SQL 断言：list 的版本必须并入记录查询的同一条 SQL，且落在资源查询连接（wal_ro）上。
+            $versionSql = array_values(array_filter(
+                $observed,
+                static fn (array $o): bool => str_contains($o['sql'], \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE),
+            ));
+            $this->assertCount(1, $versionSql, 'list 的版本必须并入记录查询的同一条 SQL，不得单独发版本查询');
+            $this->assertStringContainsString('writable_items', $versionSql[0]['sql']);
+            $this->assertSame('writable_wal_ro', $versionSql[0]['connection'], '版本子查询必须跑在资源查询连接上');
+
+            // 第二连接（同一 WAL 库）在 list 读出之后提交新标题并把版本 +1。
+            DB::connection('writable_wal_default')->table('writable_items')->where('id', $id)->update(['title' => 'committed-by-other']);
+            DB::connection('writable_wal_default')->table(\Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)
+                ->where('resource', WritableItem::class)->where('record_key', (string) $id)->update(['version' => 6]);
+
+            // list 复读：record 与 version 必须同属最新一次提交（committed-by-other / 6），绝非旧记录 + 新版本。
+            $secondResp = $this->callMcpTool($token, $listName, []);
+            $secondResp->assertOk();
+            $secondPayload = json_decode((string) $secondResp->json('result.content.0.text'), true);
+            $this->assertIsArray($secondPayload);
+            $secondRow = collect($secondPayload['records'])->firstWhere('id', $id);
+            $this->assertNotNull($secondRow);
+            $this->assertSame('committed-by-other', $secondRow['title']);
+            $this->assertSame(6, $secondRow['version']);
+
+            // get 同样必须一致：新标题 + 新版本。
+            $getResp = $this->callMcpTool($token, $getName, ['id' => $id]);
+            $getResp->assertOk();
+            $getPayload = json_decode((string) $getResp->json('result.content.0.text'), true);
+            $this->assertIsArray($getPayload);
+            $this->assertSame('committed-by-other', $getPayload['record']['title']);
+            $this->assertSame(6, $getPayload['version']);
+
+            // 用 list 早期的旧版本 5 通过 /mcp 更新 → 必须拒绝，第二连接提交的提交不被覆盖、版本保持 6。
+            $staleResp = $this->callMcpTool($token, $updateName, ['id' => $id, 'title' => 'attacker', 'expected_version' => 5]);
+            $staleResp->assertOk();
+            $staleText = (string) $staleResp->json('result.content.0.text');
+            $this->assertStringContainsString('记录已被他人修改', $staleText);
+            $this->assertSame('committed-by-other', DB::connection('writable_wal_default')->table('writable_items')->where('id', $id)->value('title'));
+            $this->assertSame(6, (int) DB::connection('writable_wal_default')->table(\Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)->where('record_key', (string) $id)->value('version'));
+        } finally {
+            WritableTestResource::$queryConnectionOverride = null;
+            WritableItem::$connectionOverride = null;
+            DB::purge('writable_wal_ro');
+            DB::purge('writable_wal_default');
+            @unlink($file);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 投影保护（第九轮）：显式投影不得被默认 table.* 覆盖
+    // ---------------------------------------------------------------------
+
+    public function test_mcp_list_and_get_preserve_resource_projection_when_write_tools_enabled(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+        $getName = $slug.'_get';
+
+        // 数据库原值为 'named update'；资源查询把它脱敏/替换成 'public-title'，并只放行 status='draft'。
+        $record = $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        $user = $this->actor();
+        $token = $user->createToken('projection', ['read', 'write', 'tool:'.$listName, 'tool:'.$getName])->plainTextToken;
+
+        WritableTestResource::$projectionOverride = 'mask';
+
+        // list：真实 /mcp
+        $listResp = $this->callMcpTool($token, $listName, []);
+        $listResp->assertOk();
+        $listPayload = json_decode((string) $listResp->json('result.content.0.text'), true);
+        $this->assertIsArray($listPayload, 'list 返回非结构化：'.(string) $listResp->json('result.content.0.text'));
+        $row = collect($listPayload['records'])->firstWhere('id', $id);
+        $this->assertNotNull($row, 'list 未返回目标记录');
+        $this->assertSame('public-title', $row['title'], 'list 必须保留资源查询的脱敏投影，不能被原值覆盖');
+        $this->assertArrayHasKey('version', $row);
+        $this->assertSame(0, $row['version']);
+        $this->assertArrayNotHasKey('status', $row, 'list 不得泄露投影之外的 status');
+        $this->assertArrayNotHasKey('body', $row);
+        $this->assertArrayNotHasKey('secret', $row);
+        $this->assertSame(['id', 'title'], array_keys($listPayload['columns']), 'columns 元数据也应只含投影字段');
+
+        // get：真实 /mcp
+        $getResp = $this->callMcpTool($token, $getName, ['id' => $id]);
+        $getResp->assertOk();
+        $getPayload = json_decode((string) $getResp->json('result.content.0.text'), true);
+        $this->assertIsArray($getPayload, 'get 返回非结构化：'.(string) $getResp->json('result.content.0.text'));
+        $this->assertSame('public-title', $getPayload['record']['title'], 'get 必须保留脱敏投影');
+        $this->assertSame(0, $getPayload['version']);
+        $this->assertArrayNotHasKey('status', $getPayload['record'], 'get 不得泄露投影之外的 status');
+        $this->assertArrayNotHasKey('body', $getPayload['record']);
+        $this->assertSame(['id', 'title'], array_keys($getPayload['columns']));
+    }
+
+    public function test_projection_without_primary_key_falls_back_to_version_zero(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+        $getName = $slug.'_get';
+
+        $record = $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        $this->actingAs($this->actor(), 'web');
+        WritableTestResource::$projectionOverride = 'no_key';
+
+        $listed = $this->invokeExecute($this->toolByName($listName), new McpRequest([]));
+        $row = collect($listed['records'])->first();
+        $this->assertNotNull($row);
+        $this->assertSame('public-title', $row['title']);
+        $this->assertSame(0, $row['version'], '投影未含主键时 version 应回退 0 而非报错');
+        $this->assertArrayNotHasKey('id', $row, '未投影主键则不应输出 id');
+        $this->assertArrayNotHasKey('status', $row);
+
+        $got = $this->invokeExecute($this->toolByName($getName), new McpRequest(['id' => $id]));
+        $this->assertSame('public-title', $got['record']['title']);
+        $this->assertSame(0, $got['version'], 'get 投影未含主键同样回退 0');
+        $this->assertArrayNotHasKey('status', $got['record']);
+    }
+
+    public function test_write_toggle_only_adds_version_field_when_projection_present(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+
+        $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $this->actingAs($this->actor(), 'web');
+        WritableTestResource::$projectionOverride = 'mask';
+
+        config(['cmf-agent.resource_tools.write_tools.enabled' => true]);
+        $on = $this->invokeExecute($this->toolByName($listName), new McpRequest([]));
+        $onRow = collect($on['records'])->first();
+        $this->assertNotNull($onRow);
+        $this->assertArrayHasKey('version', $onRow);
+        $this->assertSame('public-title', $onRow['title']);
+        $this->assertArrayNotHasKey('status', $onRow);
+
+        config(['cmf-agent.resource_tools.write_tools.enabled' => false]);
+        $off = $this->invokeExecute($this->toolByName($listName), new McpRequest([]));
+        $offRow = collect($off['records'])->first();
+        $this->assertNotNull($offRow);
+        $this->assertArrayNotHasKey('version', $offRow);
+        $this->assertSame('public-title', $offRow['title']);
+        $this->assertArrayNotHasKey('status', $offRow);
+
+        $onWithoutVersion = $onRow;
+        unset($onWithoutVersion['version']);
+        $this->assertSame($offRow, $onWithoutVersion, '开/关写工具除多一个版本字段外，记录投影应完全一致');
+        $this->assertSame(array_keys($off['columns']), array_keys($on['columns']));
+    }
+
+    // ---------------------------------------------------------------------
+    // 投影解析收尾（第十轮）：隐式别名 & 全局作用域投影
+    // ---------------------------------------------------------------------
+
+    public function test_implicit_alias_projection_is_preserved_with_and_without_write_tools(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+        $getName = $slug.'_get';
+
+        // 数据库原值 'named update'；资源查询用 SQLite 隐式别名（无 AS）脱敏为 'public-title'，仅放行 status='draft'。
+        $record = $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        $user = $this->actor();
+        $token = $user->createToken('implicit', ['read', 'write', 'tool:'.$listName, 'tool:'.$getName])->plainTextToken;
+
+        WritableTestResource::$projectionOverride = 'implicit';
+
+        // 开启写工具（默认开启）：隐式别名也必须保留脱敏 title 与 version，且不泄露投影外字段。
+        config(['cmf-agent.resource_tools.write_tools.enabled' => true]);
+
+        $listResp = $this->callMcpTool($token, $listName, []);
+        $listResp->assertOk();
+        $listPayload = json_decode((string) $listResp->json('result.content.0.text'), true);
+        $this->assertIsArray($listPayload, 'list 返回非结构化：'.(string) $listResp->json('result.content.0.text'));
+        $row = collect($listPayload['records'])->firstWhere('id', $id);
+        $this->assertNotNull($row, 'list 未返回目标记录');
+        $this->assertSame('public-title', $row['title'], '隐式别名（无 AS）也必须保留脱敏 title，不能丢字段');
+        $this->assertArrayHasKey('version', $row);
+        $this->assertArrayNotHasKey('status', $row);
+        $this->assertArrayNotHasKey('body', $row);
+        $this->assertArrayNotHasKey('secret', $row);
+        $this->assertSame(['id', 'title'], array_keys($listPayload['columns']), '隐式别名下 columns 也必须包含 title');
+
+        $getResp = $this->callMcpTool($token, $getName, ['id' => $id]);
+        $getResp->assertOk();
+        $getPayload = json_decode((string) $getResp->json('result.content.0.text'), true);
+        $this->assertIsArray($getPayload, 'get 返回非结构化：'.(string) $getResp->json('result.content.0.text'));
+        $this->assertSame('public-title', $getPayload['record']['title'], 'get 隐式别名也必须保留脱敏 title');
+        $this->assertSame(['id', 'title'], array_keys($getPayload['columns']));
+
+        // 关闭写工具：同样必须保留 title，且无版本字段。
+        config(['cmf-agent.resource_tools.write_tools.enabled' => false]);
+
+        $offList = $this->callMcpTool($token, $listName, []);
+        $offList->assertOk();
+        $offPayload = json_decode((string) $offList->json('result.content.0.text'), true);
+        $this->assertIsArray($offPayload);
+        $offRow = collect($offPayload['records'])->firstWhere('id', $id);
+        $this->assertNotNull($offRow);
+        $this->assertSame('public-title', $offRow['title']);
+        $this->assertArrayNotHasKey('version', $offRow);
+
+        $offGet = $this->callMcpTool($token, $getName, ['id' => $id]);
+        $offGet->assertOk();
+        $offGetPayload = json_decode((string) $offGet->json('result.content.0.text'), true);
+        $this->assertIsArray($offGetPayload);
+        $this->assertSame('public-title', $offGetPayload['record']['title']);
+        $this->assertArrayNotHasKey('version', $offGetPayload);
+    }
+
+    public function test_global_scope_projection_keeps_version_and_does_not_double_apply(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+        $getName = $slug.'_get';
+        $versionTable = \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE;
+
+        // 草稿记录（在作用域内）与一条 live 记录（应被作用域排除）。
+        $draft = $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $draftId = (int) $draft->getKey();
+        $live = $this->makeRecord(['title' => 'named live', 'status' => 'live']);
+        $liveId = (int) $live->getKey();
+
+        // 版本表里草稿记录真实版本为 1。
+        DB::table($versionTable)->insert([
+            'resource' => WritableItem::class,
+            'record_key' => (string) $draftId,
+            'version' => 1,
+        ]);
+
+        $user = $this->actor();
+        $token = $user->createToken('global-scope', ['read', 'write', 'tool:'.$listName, 'tool:'.$getName])->plainTextToken;
+
+        WritableTestResource::$projectionOverride = 'scope';
+
+        $statements = [];
+        DB::listen(function ($query) use (&$statements): void {
+            $statements[] = $query->sql;
+        });
+
+        $listResp = $this->callMcpTool($token, $listName, []);
+        $listResp->assertOk();
+        $listPayload = json_decode((string) $listResp->json('result.content.0.text'), true);
+        $this->assertIsArray($listPayload, 'list 返回非结构化：'.(string) $listResp->json('result.content.0.text'));
+        $row = collect($listPayload['records'])->firstWhere('id', $draftId);
+        $this->assertNotNull($row, 'list 未返回草稿记录');
+        $this->assertSame('public-title', $row['title'], '全局作用域里的脱敏投影必须保留');
+        $this->assertSame(1, $row['version'], '全局作用域投影下版本必须与 DB 一致（非 0）');
+        $this->assertArrayNotHasKey('status', $row, '不得泄露投影外的 status');
+        $this->assertNull(collect($listPayload['records'])->firstWhere('id', $liveId), '非 draft 记录应被作用域排除');
+        $this->assertSame(['id', 'title'], array_keys($listPayload['columns']));
+
+        // 版本必须并入同一条记录 SQL（含作用域过滤），且作用域过滤条件只出现一次（不重复应用）。
+        $recordSql = array_values(array_filter($statements, static fn (string $sql): bool => str_contains($sql, 'from "writable_items"')));
+        $this->assertNotEmpty($recordSql, '未捕获到写工具查询');
+        foreach ($recordSql as $sql) {
+            $this->assertSame(1, substr_count(strtolower($sql), 'status'), '作用域过滤条件不得被重复应用：'.$sql);
+        }
+
+        $getResp = $this->callMcpTool($token, $getName, ['id' => $draftId]);
+        $getResp->assertOk();
+        $getPayload = json_decode((string) $getResp->json('result.content.0.text'), true);
+        $this->assertIsArray($getPayload, 'get 返回非结构化：'.(string) $getResp->json('result.content.0.text'));
+        $this->assertSame('public-title', $getPayload['record']['title']);
+        $this->assertSame(1, $getPayload['version'], 'get 在全局作用域投影下版本必须为 1');
+
+        // 作用域外的 live 记录：get 必须按“记录不存在”拒绝，且不泄露。
+        $this->actingAs($user, 'web');
+
+        try {
+            $this->invokeExecute($this->toolByName($getName), new McpRequest(['id' => $liveId]));
+            $this->fail('作用域外的记录不应可读');
+        } catch (ToolRejection $e) {
+            $this->assertStringContainsString('记录不存在或无权访问', $e->getMessage());
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 投影解析收尾（第十一轮）：单条 selectRaw 内多个顶层列
+    // ---------------------------------------------------------------------
+
+    public function test_raw_select_with_multiple_top_level_columns_keeps_version_and_columns(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+        $getName = $slug.'_get';
+        $versionTable = \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE;
+
+        // 数据库原值 'named update'；资源查询用一条 selectRaw 同时选出主键与脱敏 title（隐式别名），仅放行 draft。
+        $record = $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        // 真实版本为 1，用于证明单条 selectRaw 多列时版本子查询未被丢弃。
+        DB::table($versionTable)->insert([
+            'resource' => WritableItem::class,
+            'record_key' => (string) $id,
+            'version' => 1,
+        ]);
+
+        $user = $this->actor();
+        $token = $user->createToken('raw-select', ['read', 'write', 'tool:'.$listName, 'tool:'.$getName])->plainTextToken;
+
+        WritableTestResource::$projectionOverride = 'raw';
+        config(['cmf-agent.resource_tools.write_tools.enabled' => true]);
+
+        // list 第 1 页：有记录，必须返回 id/title/version，且不泄露投影外字段。
+        $listResp = $this->callMcpTool($token, $listName, []);
+        $listResp->assertOk();
+        $listPayload = json_decode((string) $listResp->json('result.content.0.text'), true);
+        $this->assertIsArray($listPayload, 'list 返回非结构化：'.(string) $listResp->json('result.content.0.text'));
+        $row = collect($listPayload['records'])->firstWhere('id', $id);
+        $this->assertNotNull($row, 'list 未返回目标记录');
+        $this->assertSame('public-title', $row['title'], '单条 selectRaw 多列时 title 不能丢');
+        $this->assertSame(1, $row['version'], '单条 selectRaw 多列时版本必须与 DB 一致（非 0）');
+        $this->assertArrayNotHasKey('status', $row);
+        $this->assertArrayNotHasKey('body', $row);
+        $this->assertArrayNotHasKey('secret', $row);
+        $this->assertSame(['id', 'title'], array_keys($listPayload['columns']), '有记录时 columns 必须含 id/title');
+
+        // list 第 2 页：空页，columns 元数据仍必须包含 id/title（不能只剩 title）。
+        $emptyResp = $this->callMcpTool($token, $listName, ['page' => 2]);
+        $emptyResp->assertOk();
+        $emptyPayload = json_decode((string) $emptyResp->json('result.content.0.text'), true);
+        $this->assertIsArray($emptyPayload);
+        $this->assertSame([], $emptyPayload['records'], '第 2 页应为空');
+        $this->assertSame(1, $emptyPayload['total']);
+        $this->assertSame(['id', 'title'], array_keys($emptyPayload['columns']), '空页 columns 元数据也必须含 id/title');
+
+        // get：同样保留 id/title/version。
+        $getResp = $this->callMcpTool($token, $getName, ['id' => $id]);
+        $getResp->assertOk();
+        $getPayload = json_decode((string) $getResp->json('result.content.0.text'), true);
+        $this->assertIsArray($getPayload, 'get 返回非结构化：'.(string) $getResp->json('result.content.0.text'));
+        $this->assertSame('public-title', $getPayload['record']['title']);
+        $this->assertSame(1, $getPayload['version'], 'get 单条 selectRaw 多列时版本必须为 1');
+        $this->assertArrayNotHasKey('status', $getPayload['record']);
+        $this->assertSame(['id', 'title'], array_keys($getPayload['columns']));
+    }
+
+    // ---------------------------------------------------------------------
+    // 投影解析收尾（第十二轮）：SQLite 反斜杠结尾字符串不得吞掉结束引号/逗号
+    // ---------------------------------------------------------------------
+
+    public function test_backslash_terminated_string_projection_keeps_primary_key_and_version(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+        $getName = $slug.'_get';
+        $versionTable = \Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE;
+
+        // 数据库原值 'named update'；资源查询用 SQLite 合法投影 'public\' AS title（字符串以反斜杠结尾）+ writable_items.id。
+        $record = $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        DB::table($versionTable)->insert([
+            'resource' => WritableItem::class,
+            'record_key' => (string) $id,
+            'version' => 1,
+        ]);
+
+        $user = $this->actor();
+        $token = $user->createToken('raw-backslash', ['read', 'write', 'tool:'.$listName, 'tool:'.$getName])->plainTextToken;
+
+        WritableTestResource::$projectionOverride = 'raw_backslash';
+
+        // ---- 开启写工具 ----
+        config(['cmf-agent.resource_tools.write_tools.enabled' => true]);
+
+        $listResp = $this->callMcpTool($token, $listName, []);
+        $listResp->assertOk();
+        $listPayload = json_decode((string) $listResp->json('result.content.0.text'), true);
+        $this->assertIsArray($listPayload, 'list 返回非结构化：'.(string) $listResp->json('result.content.0.text'));
+        $row = collect($listPayload['records'])->firstWhere('id', $id);
+        $this->assertNotNull($row, 'list 未返回目标记录（反斜杠结尾字符串导致主键被吞）');
+        $this->assertSame('public\\', $row['title'], '反斜杠结尾字符串别名必须被保留');
+        $this->assertSame(1, $row['version'], '反斜杠结尾字符串下版本必须与 DB 一致（主键在场）');
+        $this->assertArrayNotHasKey('status', $row);
+        $this->assertArrayNotHasKey('body', $row);
+        $this->assertArrayNotHasKey('secret', $row);
+        $this->assertSame(['id', 'title'], array_keys($listPayload['columns']));
+
+        $emptyResp = $this->callMcpTool($token, $listName, ['page' => 2]);
+        $emptyResp->assertOk();
+        $emptyPayload = json_decode((string) $emptyResp->json('result.content.0.text'), true);
+        $this->assertIsArray($emptyPayload);
+        $this->assertSame([], $emptyPayload['records'], '第 2 页应为空');
+        $this->assertSame(1, $emptyPayload['total']);
+        $this->assertSame(['id', 'title'], array_keys($emptyPayload['columns']), '空页 columns 不得为空，须含 id/title');
+
+        $getResp = $this->callMcpTool($token, $getName, ['id' => $id]);
+        $getResp->assertOk();
+        $getPayload = json_decode((string) $getResp->json('result.content.0.text'), true);
+        $this->assertIsArray($getPayload, 'get 返回非结构化：'.(string) $getResp->json('result.content.0.text'));
+        $this->assertSame('public\\', $getPayload['record']['title']);
+        $this->assertSame(1, $getPayload['version'], 'get 反斜杠结尾字符串下版本必须为 1');
+        $this->assertArrayNotHasKey('status', $getPayload['record']);
+        $this->assertSame(['id', 'title'], array_keys($getPayload['columns']));
+
+        // ---- 关闭写工具 ----
+        config(['cmf-agent.resource_tools.write_tools.enabled' => false]);
+
+        $offList = $this->callMcpTool($token, $listName, []);
+        $offList->assertOk();
+        $offPayload = json_decode((string) $offList->json('result.content.0.text'), true);
+        $this->assertIsArray($offPayload);
+        $offRow = collect($offPayload['records'])->firstWhere('id', $id);
+        $this->assertNotNull($offRow);
+        $this->assertSame('public\\', $offRow['title']);
+        $this->assertArrayNotHasKey('version', $offRow);
+        $this->assertSame(['id', 'title'], array_keys($offPayload['columns']));
+
+        $offGet = $this->callMcpTool($token, $getName, ['id' => $id]);
+        $offGet->assertOk();
+        $offGetPayload = json_decode((string) $offGet->json('result.content.0.text'), true);
+        $this->assertIsArray($offGetPayload);
+        $this->assertSame('public\\', $offGetPayload['record']['title']);
+        $this->assertArrayNotHasKey('version', $offGetPayload);
+    }
+
+    private function makeRecord(array $attributes = []): WritableItem
+    {
+        return WritableItem::query()->create(array_merge([
+            'slug' => 'rec-'.Str::uuid(),
+            'title' => '标题',
+            'body' => '草稿正文',
+            'quantity' => 1,
+            'is_active' => false,
+            'status' => 'draft',
+        ], $attributes));
+    }
+
+    /**
+     * @return list<class-string>
+     */
+    private function generatedClasses(): array
+    {
+        return array_values(array_filter(
+            AgentPlugin::toolClasses(),
+            static fn (string $class): bool => str_starts_with($class, 'Quansitech\\Cmf\\Agent\\Generated\\'),
+        ));
+    }
+
+    private function toolByName(string $name): CmfAgentTool
+    {
+        foreach ($this->generatedClasses() as $class) {
+            $tool = app($class);
+
+            if ($tool->name() === $name) {
+                return $tool;
+            }
+        }
+
+        $this->fail("未找到自动生成的工具：{$name}");
+    }
+
+    private function invokeExecute(CmfAgentTool $tool, McpRequest $request): array
+    {
+        $method = new ReflectionMethod($tool, 'execute');
+        $method->setAccessible(true);
+
+        return $method->invoke($tool, $request);
+    }
+
+    private function makeUser(): TestUser
+    {
+        return TestUser::query()->create([
+            'name' => 'Visible actor',
+            'email' => 'writable@example.test',
+            'password' => 'test-only',
+            'abilities' => [],
+        ]);
+    }
+
+    private function grantPolicies(
+        bool $viewAny = true,
+        bool $view = true,
+        bool $write = true,
+        bool $create = true,
+        bool $update = true,
+    ): void {
+        Gate::define(AgentPlugin::MANAGE_TOKENS, static fn (TestUser $user): bool => true);
+        Gate::define('viewAny', static fn (TestUser $user, mixed $record = null): bool => $viewAny);
+        Gate::define('view', static fn (TestUser $user, mixed $record = null): bool => $view);
+        Gate::define('write', static fn (TestUser $user): bool => $write);
+        Gate::define('create', static fn (TestUser $user, mixed $record = null): bool => $create);
+        Gate::define('update', static fn (TestUser $user, mixed $record = null): bool => $update);
+    }
+
+    private function actor(
+        bool $viewAny = true,
+        bool $view = true,
+        bool $write = true,
+        bool $create = true,
+        bool $update = true,
+    ): TestUser {
+        $this->grantPolicies($viewAny, $view, $write, $create, $update);
+
+        return $this->makeUser();
+    }
+
+    private function listMcpTools(string $token): TestResponse
+    {
+        $this->app['auth']->forgetGuards();
+
+        return $this->postJson('/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'], [
+            'Authorization' => 'Bearer '.$token,
+            'Accept' => 'application/json, text/event-stream',
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $arguments
+     */
+    private function callMcpTool(string $token, string $tool, array $arguments): TestResponse
+    {
+        $this->app['auth']->forgetGuards();
+
+        return $this->postJson('/mcp', [
+            'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
+            'params' => ['name' => $tool, 'arguments' => $arguments],
+        ], [
+            'Authorization' => 'Bearer '.$token,
+            'Accept' => 'application/json, text/event-stream',
+        ]);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function mcpToolNames(TestResponse $response): array
+    {
+        return array_values(array_map(
+            static fn (array $tool): string => (string) ($tool['name'] ?? ''),
+            (array) $response->json('result.tools'),
+        ));
+    }
+}
