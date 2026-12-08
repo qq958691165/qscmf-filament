@@ -327,6 +327,47 @@ final class McpAuthorizationTest extends TestCase
         ]);
     }
 
+    public function test_read_scope_covers_actual_registered_resources_and_prompts(): void
+    {
+        $actor = $this->actor();
+        $writeOnly = $actor->createToken('Write only', ['write'])->plainTextToken;
+        $readOnly = $actor->createToken('Read only', ['read'])->plainTextToken;
+
+        foreach ([
+            'resources/list' => 'resources',
+            'resources/templates/list' => 'resourceTemplates',
+            'prompts/list' => 'prompts',
+        ] as $method => $key) {
+            $this->mcpMethod($writeOnly, $method)->assertOk()->assertJsonPath('result.'.$key, []);
+        }
+
+        $prompts = $this->mcpMethod($readOnly, 'prompts/list')->assertOk()->json('result.prompts');
+        $this->assertNotEmpty($prompts, 'AgentServer 实际注册的 prompts 必须可见');
+        $promptName = (string) $prompts[0]['name'];
+        $this->mcpMethod($writeOnly, 'prompts/get', ['name' => $promptName])->assertStatus(400);
+        $this->mcpMethod($readOnly, 'prompts/get', ['name' => $promptName])->assertOk();
+
+        // The stock method is wrapped even when this fixture registers no app resource.
+        $this->mcpMethod($readOnly, 'resources/list')->assertOk();
+        $this->mcpMethod($writeOnly, 'resources/read', ['uri' => 'cmf-agent://missing'])->assertStatus(400);
+        $this->mcpMethod($readOnly, 'resources/read', ['uri' => 'cmf-agent://missing'])->assertStatus(400);
+    }
+
+    private function mcpMethod(?string $token, string $method, array $params = []): TestResponse
+    {
+        $this->app['auth']->forgetGuards();
+
+        return $this->postJson('/mcp', [
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => $method,
+            'params' => (object) $params,
+        ], [
+            'Authorization' => 'Bearer '.$token,
+            'Accept' => 'application/json, text/event-stream',
+        ]);
+    }
+
     private function mcp(?string $token = null, ?string $tool = null, array $arguments = []): TestResponse
     {
         $this->app['auth']->forgetGuards();

@@ -136,8 +136,22 @@ final class CmfAgentServiceProvider extends ServiceProvider
         // still be deletable there). Every other failure — connection, permissions, a
         // broken linkage write — is logged and rethrown so the caller learns the grant
         // could not be revoked (the PAT itself is already gone at this point).
+        PersonalAccessToken::deleting(static function (PersonalAccessToken $token): void {
+            if (\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::suppressesDeletingListener($token)) {
+                return;
+            }
+
+            try {
+                app(\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class)->prelockForDeletingPat($token);
+            } catch (\Illuminate\Database\QueryException $exception) {
+                if (! self::oauthSchemaMissing($exception)) {
+                    throw $exception;
+                }
+            }
+        });
+
         PersonalAccessToken::deleted(static function (PersonalAccessToken $token): void {
-            if (\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::suppressesDeletingListener()) {
+            if (\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::suppressesDeletingListener($token)) {
                 return;
             }
 

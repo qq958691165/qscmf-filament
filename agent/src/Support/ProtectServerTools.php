@@ -15,7 +15,7 @@ use ReflectionProperty;
 
 final class ProtectServerTools
 {
-    private const METHODS = [ProtectedListTools::class, ProtectedCallTool::class];
+    private const METHODS = [ProtectedListTools::class, ProtectedCallTool::class, ProtectedListResources::class, ProtectedReadResource::class, ProtectedListResourceTemplates::class, ProtectedListPrompts::class, ProtectedGetPrompt::class];
 
     public static function apply(AgentServer $server): void
     {
@@ -43,7 +43,12 @@ final class ProtectServerTools
             $name = $wrapper::RPC_METHOD;
             $registered = $methods[$name] ?? null;
 
-            if ($registered !== null && self::isStockRegistration($registered, $wrapper::STOCK_HANDLER)) {
+            if ($registered === null || is_a($registered, $wrapper, true)) {
+                continue;
+            }
+
+            // Read scope must cover the method actually registered, not only Laravel's stock handler.
+            if (str_starts_with($name, 'resources/') || str_starts_with($name, 'prompts/') || self::isStockRegistration($registered, $wrapper::STOCK_HANDLER)) {
                 $stockMethods[$name] = $registered;
                 $server->addMethod($name, $wrapper);
             }

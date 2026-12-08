@@ -391,11 +391,272 @@ final class OAuthHardeningTest extends TestCase
      *
      * @param  callable(): mixed  $fn
      */
+    public function test_internal_revocation_suppression_is_exact_and_nested_safe(): void
+    {
+        [$clientA, $idA] = $this->oauthReadToken();
+        $actor = \Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser::query()->firstWhere('email', 'actor@example.test');
+        $chainA = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $idA)->value('chain_id');
+        [$clientB, $idB, $refreshB] = $this->oauthReadToken($actor);
+        $chainB = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $idB)->value('chain_id');
+
+        // Internal chain revocation deletes A's PAT with module-listener suppression.
+        $this->app->make(\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class)->revokeChain((string) $chainA);
+        $this->assertNull(PersonalAccessToken::query()->find($idA));
+        $this->assertTrue(PersonalAccessToken::query()->whereKey($idB)->exists());
+
+        // A separate PAT deleted in the same process must still reach this module's listener.
+        $suppressedAtDeleted = null;
+        $this->withTemporaryDeletedListener(
+            static function (PersonalAccessToken $token) use (&$suppressedAtDeleted): void {
+                $suppressedAtDeleted = \Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::suppressesDeletingListener($token);
+            },
+            static fn (): bool => PersonalAccessToken::query()->findOrFail($idB)->delete(),
+        );
+
+        $this->assertFalse($suppressedAtDeleted);
+        $this->assertNotNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainB)->value('revoked_at'));
+        $this->refresh($clientB, $refreshB)->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
+    }
+
+    public function test_transactional_external_delete_prelocks_chain_before_pat_delete(): void
+    {
+        [, $id, $refresh] = $this->oauthReadToken();
+        $baselineLevel = \Illuminate\Support\Facades\DB::connection()->transactionLevel();
+        $chainId = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $id)->value('chain_id');
+        $events = [];
+        $revokerClass = \Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class;
+        $revokerClass::$prelockTestHook = static function (PersonalAccessToken $token) use (&$events): void {
+            $events[] = 'prelock:'.$token->getKey();
+        };
+        $this->withTemporaryDeletingListener(
+            static function (PersonalAccessToken $token) use (&$events): void { $events[] = 'deleting:'.$token->getKey(); },
+            static function () use ($id): void {
+                \Illuminate\Support\Facades\DB::connection()->transaction(static function () use ($id): void {
+                    PersonalAccessToken::query()->findOrFail($id)->delete();
+                });
+            },
+        );
+        $revokerClass::$prelockTestHook = null;
+
+        $this->assertSame(['prelock:'.$id, 'deleting:'.$id], $events, '外层事务中 chain 预锁必须先于 PAT 删除');
+        $this->assertNotNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainId)->value('revoked_at'));
+        $this->assertSame($baselineLevel, \Illuminate\Support\Facades\DB::connection()->transactionLevel());
+    }
+
+    public function test_delete_or_fail_revokes_chain_and_host_deleted_exception_leaves_no_package_transaction(): void
+    {
+        [, $id, $refresh] = $this->oauthReadToken();
+        $baselineLevel = \Illuminate\Support\Facades\DB::connection()->transactionLevel();
+        $actor = \Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser::query()->firstWhere('email', 'actor@example.test');
+        $chainId = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $id)->value('chain_id');
+        PersonalAccessToken::query()->findOrFail($id)->deleteOrFail();
+        $this->assertNull(PersonalAccessToken::query()->find($id));
+        $this->assertNotNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainId)->value('revoked_at'));
+
+        [, $id2] = $this->oauthReadToken($actor);
+        $chainId2 = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $id2)->value('chain_id');
+        $pat = PersonalAccessToken::query()->findOrFail($id2);
+        try {
+            $this->withTemporaryDeletedListener(
+                static function (): void { throw new \RuntimeException('host deleted observer refused'); },
+                static fn (): bool => $pat->delete(),
+            );
+            $this->fail('宿主 deleted 监听器抛错时 delete() 应传播异常。');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('host deleted observer refused', $exception->getMessage());
+        }
+        $this->assertNull(PersonalAccessToken::query()->find($id2));
+        $this->assertNotNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainId2)->value('revoked_at'));
+        $this->assertSame($baselineLevel, \Illuminate\Support\Facades\DB::connection()->transactionLevel());
+    }
+
+    public function test_cross_connection_pat_deletion_fails_closed(): void
+    {
+        [, $id, $refresh] = $this->oauthReadToken();
+        $chainId = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $id)->value('chain_id');
+        config(['database.connections.w34_foreign' => config('database.connections.sqlite')]);
+        $foreign = PersonalAccessToken::query()->findOrFail($id)->setConnection('w34_foreign');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('同一数据库连接');
+        $this->app->make(\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class)->prelockForDeletingPat($foreign);
+    }
+
+    public function test_deleted_event_runs_after_database_delete_and_before_chain_revocation(): void
+    {
+        [, $id] = $this->oauthReadToken();
+        $chainId = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $id)->value('chain_id');
+        $observed = null;
+
+        $this->withPrependedDeletedListener(
+            static function (PersonalAccessToken $token) use (&$observed, $id, $chainId): void {
+                $observed = [
+                    'pat_row_exists' => \Illuminate\Support\Facades\DB::table('personal_access_tokens')->where('id', $id)->exists(),
+                    'model_exists' => $token->exists,
+                    'chain_revoked' => \Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainId)->value('revoked_at') !== null,
+                ];
+            },
+            static fn (): bool => PersonalAccessToken::query()->findOrFail($id)->delete(),
+        );
+
+        $this->assertSame([
+            'pat_row_exists' => false,
+            'model_exists' => false,
+            'chain_revoked' => false,
+        ], $observed, 'deleted 触发时数据库 DELETE 必须已完成，且撤销尚未开始');
+        $this->assertNotNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainId)->value('revoked_at'));
+    }
+
+    public function test_deleted_revokes_chains_added_after_prelock(): void
+    {
+        [, $id] = $this->oauthReadToken();
+        $original = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $id)->firstOrFail();
+        $chainA = (string) $original->chain_id;
+        $chainB = 'w34-late-'.bin2hex(random_bytes(6));
+
+        $this->withTemporaryDeletingListener(
+            static function (PersonalAccessToken $token) use ($original, $chainB): void {
+                \Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->create([
+                    'chain_id' => $chainB,
+                    'client_id' => $original->client_id,
+                    'user_id' => $original->user_id,
+                    'user_type' => $original->user_type,
+                ]);
+                \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->create([
+                    'client_id' => $original->client_id,
+                    'user_id' => $original->user_id,
+                    'user_type' => $original->user_type,
+                    'access_token_id' => $token->getKey(),
+                    'refresh_token_hash' => hash('sha256', $chainB),
+                    'scopes' => [], 'tools' => [], 'abilities' => [],
+                    'chain_id' => $chainB,
+                ]);
+            },
+            static fn (): bool => PersonalAccessToken::query()->findOrFail($id)->delete(),
+        );
+
+        foreach ([$chainA, $chainB] as $chainId) {
+            $this->assertNotNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainId)->value('revoked_at'));
+        }
+    }
+
+    public function test_nested_pat_delete_does_not_revoke_vetoed_outer_chain(): void
+    {
+        [$clientA, $idA, $refreshA] = $this->oauthReadToken();
+        $actor = \Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser::query()->firstWhere('email', 'actor@example.test');
+        [, $idB] = $this->oauthReadToken($actor);
+        $chainA = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $idA)->value('chain_id');
+        $chainB = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $idB)->value('chain_id');
+        $baseline = \Illuminate\Support\Facades\DB::connection()->transactionLevel();
+
+        $this->withTemporaryDeletingListener(
+            static function (PersonalAccessToken $token) use ($idA, $idB): ?bool {
+                if ($token->getKey() !== $idA) {
+                    return null;
+                }
+
+                PersonalAccessToken::query()->findOrFail($idB)->delete();
+
+                return false; // host vetoes the outer delete after the nested delete completed
+            },
+            static fn (): bool => PersonalAccessToken::query()->findOrFail($idA)->delete(),
+        );
+
+        $this->assertTrue(PersonalAccessToken::query()->whereKey($idA)->exists());
+        $this->assertNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainA)->value('revoked_at'));
+        $this->assertFalse(PersonalAccessToken::query()->whereKey($idB)->exists());
+        $this->assertNotNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainB)->value('revoked_at'));
+        $this->assertSame($baseline, \Illuminate\Support\Facades\DB::connection()->transactionLevel());
+        $this->refresh($clientA, $refreshA)->assertOk();
+    }
+
+    public function test_cross_connection_deleted_path_fails_closed_without_delete_or_revocation(): void
+    {
+        [, $id] = $this->oauthReadToken();
+        $chainId = \Quansitech\Cmf\Agent\OAuth\Models\OAuthToken::query()->where('access_token_id', $id)->value('chain_id');
+        $baseline = \Illuminate\Support\Facades\DB::connection()->transactionLevel();
+        config(['database.connections.w34_foreign' => config('database.connections.sqlite')]);
+        $foreign = PersonalAccessToken::query()->findOrFail($id)->setConnection('w34_foreign');
+
+        try {
+            $foreign->delete();
+            $this->fail('跨连接删除必须 fail closed。');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('PAT 与 OAuth 授权必须使用同一数据库连接。', $exception->getMessage());
+        }
+
+        $this->assertTrue(PersonalAccessToken::query()->whereKey($id)->exists());
+        $this->assertNull(\Quansitech\Cmf\Agent\OAuth\Models\OAuthChain::query()->where('chain_id', $chainId)->value('revoked_at'));
+        $this->assertSame($baseline, \Illuminate\Support\Facades\DB::connection()->transactionLevel());
+    }
+
+    /**
+     * @param  callable(): mixed  $fn
+     */
+    private function withTemporaryDeletedListener(callable $listener, callable $fn): mixed
+    {
+        $dispatcher = PersonalAccessToken::getEventDispatcher();
+        $event = 'eloquent.deleted: '.PersonalAccessToken::class;
+        $before = $dispatcher->getRawListeners()[$event] ?? [];
+        $dispatcher->listen($event, $listener);
+
+        try {
+            return $fn();
+        } finally {
+            $dispatcher->forget($event);
+
+            foreach ($before as $original) {
+                // Laravel only accepts class-string method arrays as raw listeners; object arrays
+                // must be wrapped into a closure before being re-registered.
+                if (is_array($original) && isset($original[0]) && is_object($original[0])) {
+                    $callable = $original;
+                    $original = static fn (...$args) => $callable(...$args);
+                }
+
+                $dispatcher->listen($event, $original);
+            }
+        }
+    }
+
+    /** @param  callable(): mixed  $fn */
+    private function withPrependedDeletedListener(callable $listener, callable $fn): mixed
+    {
+        $dispatcher = PersonalAccessToken::getEventDispatcher();
+        $event = 'eloquent.deleted: '.PersonalAccessToken::class;
+        $before = $dispatcher->getRawListeners()[$event] ?? [];
+        $dispatcher->forget($event);
+        $dispatcher->listen($event, $listener);
+
+        foreach ($before as $original) {
+            if (is_array($original) && isset($original[0]) && is_object($original[0])) {
+                $callable = $original;
+                $original = static fn (...$args) => $callable(...$args);
+            }
+
+            $dispatcher->listen($event, $original);
+        }
+
+        try {
+            return $fn();
+        } finally {
+            $dispatcher->forget($event);
+
+            foreach ($before as $original) {
+                if (is_array($original) && isset($original[0]) && is_object($original[0])) {
+                    $callable = $original;
+                    $original = static fn (...$args) => $callable(...$args);
+                }
+
+                $dispatcher->listen($event, $original);
+            }
+        }
+    }
+
     private function withTemporaryDeletingListener(callable $listener, callable $fn): mixed
     {
         $dispatcher = PersonalAccessToken::getEventDispatcher();
         $event = 'eloquent.deleting: '.PersonalAccessToken::class;
-        $before = $dispatcher->getListeners($event);
+        $before = $dispatcher->getRawListeners()[$event] ?? [];
 
         $dispatcher->listen($event, $listener);
 
@@ -405,16 +666,21 @@ final class OAuthHardeningTest extends TestCase
             $dispatcher->forget($event);
 
             foreach ($before as $original) {
+                if (is_array($original) && isset($original[0]) && is_object($original[0])) {
+                    $callable = $original;
+                    $original = static fn (...$args) => $callable(...$args);
+                }
+
                 $dispatcher->listen($event, $original);
             }
         }
     }
 
-    private function oauthReadToken(): array
+    private function oauthReadToken(?\Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser $actor = null): array
     {
         $client = $this->registerClient();
         [$verifier, $challenge] = $this->pkce();
-        $this->actingAs($this->actor(), 'web');
+        $this->actingAs($actor ?? $this->actor(), 'web');
 
         $code = $this->approve($client, $challenge, 'read offline_access');
         $token = $this->exchange($client, $code, $verifier)->assertOk();

@@ -64,7 +64,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
                 ->nullable()
                 ->title('期望的并发版本（可选，来自上次读取的 version，用于乐观锁）');
             $properties['expected_snapshot'] = $schema->string()
-                ->nullable()
+                ->required()
                 ->title('调用方读取时的记录快照（必填，来自 get/list 的 snapshot，用于检测任何非 Agent 写入）');
         }
 
@@ -239,15 +239,21 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         $query = static::$resource::getEloquentQuery();
         $connection = $query->getConnection()->getName();
 
-        return DB::connection($connection)->transaction(function () use ($request, $actor, $id, $expected, $expectedVersion, $expectedSnapshot, $query): array {
+        return DB::connection($connection)->transaction(function () use ($request, $actor, $id, $expected, $expectedVersion, $expectedSnapshot): array {
             // 先在资源查询的作用域/投影内锁定目标，确认记录仍在可见范围内；
             // 再在同一事务/连接上按主键重载无投影的完整记录用于快照与写入。
-            $scopedRecord = $query->lockForUpdate()->find($id);
+            //
+            // 作用域必须只应用一次并固化后再注入内部真实主键：全局作用域里的 select()/selectRaw()
+            // （如 `selectRaw('quantity as id, title')`）在查询执行时才生效，未固化时注入的
+            // 真实主键列会被覆盖，身份检查退化成信任投影主键（评审反例）。
+            $scoped = $this->finalScopedQuery(static::$resource::getEloquentQuery());
+            $scopedRecord = $scoped->lockForUpdate()->find($id);
 
             if (! $scopedRecord instanceof Model) {
                 throw new ToolRejection('记录不存在或无权访问。');
             }
 
+            $this->trustedRecordKey($scopedRecord);
             $record = $this->fullRecordForSnapshot($scopedRecord, $id, true);
 
             if (! $record instanceof Model) {
@@ -303,8 +309,13 @@ abstract class ResourceWriteTool extends ResourceAgentTool
 
             // 无任何实际字段变更（例如只传 id）：不保存、不推进版本、不改 updated_at，直接返回 changed=[]。
             if ($dirty === []) {
-                $unchangedFresh = static::$resource::getEloquentQuery()->find($id);
+                $unchangedFresh = $this->finalScopedQuery(static::$resource::getEloquentQuery())->find($id);
                 $unchangedFresh = $unchangedFresh instanceof Model ? $unchangedFresh : null;
+
+                if ($unchangedFresh instanceof Model) {
+                    // 写后回显的身份必须可证明：投影拿不到内部主键时保守拒绝，不信任投影 getKey()。
+                    $this->trustedRecordKey($unchangedFresh, true);
+                }
 
                 return $this->buildWriteResponse($actor, $record, $unchangedFresh, []);
             }
@@ -324,8 +335,13 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             }
 
             // 回显只认资源查询命中且通过 view 的结果；查不到时不回退内存模型，也不泄露 changed.after。
-            $fresh = static::$resource::getEloquentQuery()->find($id);
+            // 与入口同样固化作用域后再取：写后回显的身份必须由内部真实主键证明。
+            $fresh = $this->finalScopedQuery(static::$resource::getEloquentQuery())->find($id);
             $fresh = $fresh instanceof Model ? $fresh : null;
+
+            if ($fresh instanceof Model) {
+                $this->trustedRecordKey($fresh, true);
+            }
 
             // 先校验写后记录的 view 权限，再决定是否读取/回显 after：
             // 记录仍在资源查询范围内、但更新后的状态使 Policy 拒绝查看时，after 必须一并省略，避免泄露新值。
@@ -914,7 +930,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         // 主键被 columns_bypass 保护时，摘要不得回显主键值（连调用方传入的 id 也不回显）。
         $keyName = $this->recordKeyName();
 
-        if ($keyName !== null && $this->options()->columnsBypassHits($keyName)) {
+        if ($keyName === null || $this->options()->columnsBypassHits($keyName)) {
             return '修改'.$label.'：'.($parts === [] ? '（无字段）' : implode('，', $parts));
         }
 

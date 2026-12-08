@@ -126,10 +126,11 @@ final class ShowTableTest extends TestCase
         $this->listMcpTools($readToken)->assertOk()->assertJsonCount(1, 'result.tools');
         $this->callMcpTool($readToken, 'boot-write-tool', ['value' => 'read'])->assertStatus(400)
             ->assertJsonPath('error.message', 'Tool [boot-write-tool] not found.');
-        $this->listMcpTools($writeToken)->assertOk()->assertJsonCount(2, 'result.tools')
-            ->assertJsonPath('result.tools.1.name', 'boot-write-tool')
-            ->assertJsonPath('result.tools.1.title', 'Boot write tool')
-            ->assertJsonPath('result.tools.1.annotations.idempotentHint', true);
+        // read/write 独立后，write-only 不再看到只读的 show-table，只剩写工具。
+        $this->listMcpTools($writeToken)->assertOk()->assertJsonCount(1, 'result.tools')
+            ->assertJsonPath('result.tools.0.name', 'boot-write-tool')
+            ->assertJsonPath('result.tools.0.title', 'Boot write tool')
+            ->assertJsonPath('result.tools.0.annotations.idempotentHint', true);
 
         Agents::mapToolResultsUsing(static function (array $result, BootWriteTool $tool, McpRequest $request): array {
             return [...$result, 'mapped' => $tool->name(), 'mapped_value' => $request->get('value')];
@@ -175,7 +176,10 @@ final class ShowTableTest extends TestCase
             $resolutions++;
         });
 
-        $this->listMcpTools($token)->assertOk()->assertJsonPath('result.tools.2.name', 'execute_tools');
+        $names = collect($this->listMcpTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
+        $this->assertContains('execute_tools', $names);
+        $this->assertNotContains('show-table', $names, 'write-only 不得看到只读工具');
+        $this->assertNotContains('search_tools', $names, 'write-only 不得看到只读工具');
         $this->assertSame(0, $resolutions);
 
         $response = $this->callMcpTool($token, 'execute_tools', [
@@ -262,7 +266,8 @@ final class ShowTableTest extends TestCase
         $token = $this->actor()->createToken('Write', ['write'])->plainTextToken;
         Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
 
-        $this->listMcpTools($token)->assertOk()->assertJsonCount(2, 'result.tools');
+        $names = collect($this->listMcpTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
+        $this->assertSame(['boot-write-tool'], $names);
         $this->callMcpTool($token, 'standalone-tool', [])->assertStatus(400)
             ->assertJsonPath('error.message', 'Tool [standalone-tool] not found.');
     }

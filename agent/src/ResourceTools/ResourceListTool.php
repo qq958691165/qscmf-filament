@@ -123,13 +123,15 @@ abstract class ResourceListTool extends ResourceAgentTool
                 $total = (clone $countQuery)->count();
 
                 // ① 当页主键（投影查询，不含版本列），用于锁定完整真实记录。
-                $keyRecords = $newQuery()->applyScopes()->withoutGlobalScopes()->forPage($page, $perPage)->get();
+                $keyQuery = $newQuery()->applyScopes()->withoutGlobalScopes()->forPage($page, $perPage);
+                $this->addTrustedIdentity($keyQuery);
+                $keyRecords = $keyQuery->get();
 
                 $keys = [];
                 $keysReady = true;
 
                 foreach ($keyRecords as $keyRecord) {
-                    $key = $keyRecord->getKey();
+                    $key = $this->trustedRecordKey($keyRecord);
 
                     if (! is_int($key) && ! is_string($key)) {
                         $keysReady = false;

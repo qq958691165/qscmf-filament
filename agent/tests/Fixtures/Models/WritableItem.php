@@ -24,6 +24,9 @@ class WritableItem extends Model
     public static ?array $guardedOverride = null;
     public static bool $stringKey = false;
 
+    /** 测试开关：为 true 时全局作用域把主键投影改写成 quantity（模拟投影主键 ≠ 真实主键）。 */
+    public static bool $keyProjectionScope = false;
+
     public function getKeyType()
     {
         return static::$stringKey ? "string" : parent::getKeyType();
@@ -65,6 +68,17 @@ class WritableItem extends Model
             if (static::$hideHiddenTitle) {
                 $builder->where('title', '!=', '__hidden__');
             }
+        });
+
+        // 复审 R2：作用域把主键投影改写成 quantity（真实 id=1 / quantity=2 → 投影主键 2），
+        // 用来复现“update 写 A 却回显 id=2”的身份错配窗口。
+        static::addGlobalScope('test_key_projection', function (Builder $builder): void {
+            if (! static::$keyProjectionScope) {
+                return;
+            }
+
+            $table = $builder->getModel()->getTable();
+            $builder->selectRaw($table.'.quantity as id, '.$table.'.title');
         });
     }
 

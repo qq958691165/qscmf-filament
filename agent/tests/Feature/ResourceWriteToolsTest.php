@@ -88,6 +88,7 @@ final class ResourceWriteToolsTest extends TestCase
         WritableItem::$connectionOverride = null;
         WritableItem::$hideHiddenTitle = false;
         WritableItem::$emptyFillable = false;
+        WritableItem::$keyProjectionScope = false;
         WritableTestResource::$queryConnectionOverride = null;
         WritableTestResource::$projectionOverride = null;
         WritableTestResource::$breakTable = false;
@@ -2092,6 +2093,85 @@ final class ResourceWriteToolsTest extends TestCase
         $this->assertIsArray($offGetPayload);
         $this->assertSame('public\\', $offGetPayload['record']['title']);
         $this->assertArrayNotHasKey('version', $offGetPayload);
+    }
+
+    // ---------------------------------------------------------------------
+    // 复审 R2：全局作用域改写主键投影（投影主键 ≠ 真实主键）必须整条链路 fail closed
+    // ---------------------------------------------------------------------
+
+    public function test_key_rewriting_global_scope_is_rejected_by_get_list_and_update(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $getName = $slug.'_get';
+        $listName = $slug.'_list';
+        $update = $this->toolByName($slug.'_update');
+
+        // A：真实 id=1、quantity=2（作用域投影后主键变 2）；B：真实 id=2、quantity=1（投影后主键变 1）。
+        $recordA = $this->makeRecord(['title' => 'row-A', 'quantity' => 2]);
+        $recordB = $this->makeRecord(['title' => 'row-B', 'quantity' => 1]);
+        $idA = (int) $recordA->getKey();
+        $idB = (int) $recordB->getKey();
+
+        $user = $this->actor();
+        $token = $user->createToken('key-projection', ['read', 'write', 'tool:'.$listName, 'tool:'.$getName])->plainTextToken;
+
+        // 作用域生效前正常读取 A：这正是评审用来发起 update 的有效 v2 快照与版本。
+        $readable = $this->decodedMcp($token, $getName, ['id' => $idA]);
+        $snapshot = (string) ($readable['snapshot'] ?? '');
+        $versionBefore = (int) ($readable['version'] ?? -1);
+        $this->assertStringStartsWith('v2:', $snapshot, '读取 A 必须返回 v2 快照');
+        $storedBefore = $this->storedVersion($idA);
+
+        // 模型级全局作用域把主键投影改写成 quantity。
+        WritableItem::$keyProjectionScope = true;
+
+        $this->actingAs($user, 'web');
+
+        // get：投影主键与内部真实主键不一致 → 拒绝，且不得返回错配身份。
+        try {
+            $this->invokeExecute($this->toolByName($getName), new McpRequest(['id' => $idA]));
+            $this->fail('投影主键被全局作用域改写时 get 本应拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertStringContainsString('资源投影主键不可信', $e->getMessage());
+        }
+
+        // list：同样不得把投影主键当成记录身份输出。
+        try {
+            $this->invokeExecute($this->toolByName($listName), new McpRequest([]));
+            $this->fail('投影主键被全局作用域改写时 list 本应拒绝。');
+        } catch (ToolRejection $e) {
+            $this->assertStringContainsString('资源投影主键不可信', $e->getMessage());
+        }
+
+        // update：评审反例——修复前这里会写成功，响应 record.id=2 与实际写入的 A(id=1) 不一致。
+        try {
+            $this->invokeExecute($update, new McpRequest([
+                'id' => $idA,
+                'title' => 'changed-A',
+                'expected_snapshot' => $snapshot,
+                'expected_version' => $versionBefore,
+            ]));
+            $this->fail('投影主键被全局作用域改写时 update 本应拒绝，绝不能写入后回显错配身份。');
+        } catch (ToolRejection $e) {
+            $this->assertStringContainsString('资源投影主键不可信', $e->getMessage());
+        }
+
+        // 拒绝之后：A/B 两行业务数据、真实版本都不得变化。
+        $this->assertSame('row-A', DB::table('writable_items')->where('id', $idA)->value('title'));
+        $this->assertSame(2, (int) DB::table('writable_items')->where('id', $idA)->value('quantity'));
+        $this->assertSame('row-B', DB::table('writable_items')->where('id', $idB)->value('title'));
+        $this->assertSame(1, (int) DB::table('writable_items')->where('id', $idB)->value('quantity'));
+        $this->assertSame($storedBefore, $this->storedVersion($idA), '被拒绝的 update 不得推进版本');
+        $this->assertSame($storedBefore, $this->storedVersion($idB), 'B 的记录未被触碰');
+    }
+
+    /** 指定记录当前持久化的写入版本（无记录视为 0）。 */
+    private function storedVersion(int $id): int
+    {
+        return (int) (DB::table(\Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore::TABLE)
+            ->where('resource', WritableItem::class)
+            ->where('record_key', (string) $id)
+            ->value('version') ?? 0);
     }
 
     private function makeRecord(array $attributes = []): WritableItem

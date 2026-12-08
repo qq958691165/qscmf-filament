@@ -32,6 +32,75 @@ abstract class ResourceAgentTool extends CmfAgentTool
     /** @var class-string<\Filament\Resources\Resource> */
     protected static string $resource;
 
+    private ?string $identityAlias = null;
+
+    /** 最近一次 addTrustedIdentity() 是否真的往 SELECT 列表追加了内部主键别名。 */
+    private bool $identityInjected = false;
+
+    protected function addTrustedIdentity(Builder $query): void
+    {
+        // SELECT *：真实主键本来就在结果里，无需追加，也不能凭别名判断身份。
+        if ($query->getQuery()->columns === null) {
+            $this->identityInjected = false;
+
+            return;
+        }
+
+        $this->identityAlias ??= '__cmf_identity_'.bin2hex(random_bytes(16));
+        $this->identityInjected = true;
+        $grammar = $query->getQuery()->getGrammar();
+        $query->selectRaw($grammar->wrap($query->getModel()->getQualifiedKeyName()).' as '.$grammar->wrap($this->identityAlias));
+    }
+
+    /**
+     * 把全局作用域只应用一次并固化，再追加内部真实主键别名。
+     *
+     * 直接对未应用作用域的 Builder 注入别名并不成立：全局作用域在查询执行时才生效，
+     * 作用域里的 select()/selectRaw()（例如 `selectRaw('quantity as id, title')`）会改写
+     * SELECT 列表，把已注入的内部主键覆盖掉，模型主键于是变成投影值（评审反例：update 写入
+     * A 却回显 id=2）。这里与 ResourceGetTool 采用同一做法：先 applyScopes() 让作用域落到
+     * 查询上，再 withoutGlobalScopes() 阻止执行期二次应用，最后在最终 SELECT 列表上注入别名。
+     */
+    protected function finalScopedQuery(Builder $query): Builder
+    {
+        $final = $query->applyScopes()->withoutGlobalScopes();
+        $this->addTrustedIdentity($final);
+
+        return $final;
+    }
+
+    /**
+     * 解析模型对外可见主键。
+     *
+     * @param  bool  $requireVerifiable  写后回显等场景：必须能由内部别名证明真实主键；
+     *                                   最近一次注入确实发生过却拿不到别名列时保守拒绝。
+     */
+    protected function trustedRecordKey(Model $record, bool $requireVerifiable = false): mixed
+    {
+        if ($this->identityAlias === null) {
+            return $record->getKey();
+        }
+
+        $attributes = $record->getAttributes();
+
+        if (! array_key_exists($this->identityAlias, $attributes)) {
+            if ($requireVerifiable && $this->identityInjected) {
+                throw new ToolRejection('资源投影未包含内部真实主键，已保守拒绝读取。');
+            }
+
+            return $record->getKey(); // Full-record queries carry no projection alias.
+        }
+
+        $real = $attributes[$this->identityAlias];
+        $projected = $record->getKey();
+
+        if ($real === null || ($projected !== null && (string) $projected !== (string) $real)) {
+            throw new ToolRejection('资源投影主键不可信，已保守拒绝读取。');
+        }
+
+        return $projected; // Missing public key remains non-updatable, even when an internal key exists.
+    }
+
     public function shouldRegister(): bool
     {
         if ($this->resourceIsExcluded()
@@ -228,6 +297,8 @@ abstract class ResourceAgentTool extends CmfAgentTool
      */
     protected function serialize(Model $record, ?array $allowedFields = null): array
     {
+        $this->trustedRecordKey($record);
+
         // 阻断2（第五轮）：主键也走与普通字段相同的敏感字段检查与叶值归一化，
         // 避免声明在 $hidden / 硬禁名单中的自定义主键绕过约束直接进入响应。
         $keyName = (string) $record->getKeyName();
@@ -375,6 +446,8 @@ abstract class ResourceAgentTool extends CmfAgentTool
      */
     protected function addVersionColumn(Builder $query, string $modelClass, bool $includeVersion): bool
     {
+        $this->addTrustedIdentity($query);
+
         if (! $includeVersion) {
             return false;
         }
@@ -553,7 +626,7 @@ abstract class ResourceAgentTool extends CmfAgentTool
         foreach (array_keys($record->getAttributes()) as $attribute) {
             $attribute = strtolower((string) $attribute);
 
-            if ($attribute === '' || $attribute === '__agent_version') {
+            if ($attribute === '' || $attribute === '__agent_version' || $attribute === $this->identityAlias) {
                 continue;
             }
 

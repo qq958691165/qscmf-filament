@@ -69,6 +69,8 @@ abstract class ResourceGetTool extends ResourceAgentTool
                     throw new ToolRejection('记录不存在或无权访问。');
                 }
 
+                $this->trustedRecordKey($record);
+
                 if (Gate::forUser($actor)->denies('view', $record)) {
                     throw new ToolRejection('无权查看该记录。');
                 }
@@ -99,6 +101,8 @@ abstract class ResourceGetTool extends ResourceAgentTool
                 if ($record === null) {
                     throw new ToolRejection('记录不存在或无权访问。');
                 }
+
+                $this->trustedRecordKey($record);
 
                 if (Gate::forUser($actor)->denies('view', $record)) {
                     throw new ToolRejection('无权查看该记录。');
@@ -132,6 +136,8 @@ abstract class ResourceGetTool extends ResourceAgentTool
                 if ($record === null) {
                     throw new ToolRejection('记录不存在或无权访问。');
                 }
+
+                $this->trustedRecordKey($record);
 
                 if (Gate::forUser($actor)->denies('view', $record)) {
                     throw new ToolRejection('无权查看该记录。');

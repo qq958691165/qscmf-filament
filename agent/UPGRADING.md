@@ -46,10 +46,21 @@
 
 ## 安全返修边界（review 6221147162）
 
-- OAuth PAT 完成批量、静默或单条删除后，其 refresh 不再续发；身份错配也撤销整链。正常轮换走内部无事件消费路径，外部撤销走 chain → OAuth 行 → PAT。绕过服务的任意 SQL 与 refresh 并发竞争不在应用层串行化保证内，生产入口应统一走链撤销服务。
+- OAuth PAT 完成批量、静默或单条删除后，其 refresh 不再续发；身份错配也撤销整链。正常轮换保留宿主模型事件，仅按连接和 PAT 主键抑制本模块的递归监听器。事务内逐模型删除在 deleting 仅预锁 chain，deleted 才撤销；无外层事务的 DELETE 语句完成后再执行撤销，不创建跨事件事务。任意 SQL/静默/批量删除不触发事件，refresh 会检查 PAT 是否仍存在。宿主 observer 自行取得其他业务锁的顺序不受本模块控制。
 - 物理清理过期 access PAT 会终止关联 refresh，即使 refresh 自身尚未到期。运维清理任务必须按这一撤销语义安排，不能把 access 到期等同于必须立即物理删除。
 - columns_bypass 同时限制生成工具的读取与写入；裸字段匹配各层同名段，路径匹配自身及后代，不支持通配。全局与逐资源名单叠加，不能覆盖 hidden 或硬禁名单。
 - resources=[] 保持不开放；tools=[] 保持不生成。exclude 在发现与调用两层拒绝。分页上限取硬上限 50、全局及资源限制最小值；名称和持久绑定仍强制稳定。
 - update 业务字段均可省略，但已提交必填字段仍不得为空。空 fillable 仅在明确 guarded=[]、候选可 fill 且 write_fields 显式点名时放行。
 - 首版仅为整数主键生成 get/update；字符串或 UUID 主键保留 list，不自动提供 get/update。is_first_party 缺省 false，仅严格布尔 true 显示第一方身份，不代表第三方安全认证。
-- 本批不改变 read/write 产品语义，不实施强制快照或跨连接版本表 DDL。SQLite 功能回归不能证明 MySQL/PostgreSQL 真并发、生产升级或性能预算通过。
+- read/write 为独立 scope，write 不隐含 read；update 强制快照且仅限默认连接，不实施跨连接版本表 DDL。SQLite 功能回归不能证明 MySQL/PostgreSQL 真并发、生产升级或性能预算通过。
+
+
+## update 客户端并发契约（snapshot v2）
+
+1. 先调用同一资源的 get/list，取得目标记录 ID 和 `snapshot`；缺快照时不得更新。
+2. update 必须提交非 null 字符串 `expected_snapshot`，值为本次读取的完整 snapshot，连同 ID 和本次要修改的字段。`version` / 时间校验为可选附加条件，不能代替 snapshot。
+3. 若返回冲突或格式失效，应重新 get/list，展示最新内容、重新确认修改后再提交；不得仅循环重放旧请求。
+
+v2 使用现有 APP_KEY 域分离派生 HMAC-SHA256，完整主表原始字段（含 hidden/bypass）继续参与变化检测，但不输出这些字段。缺失或非法 APP_KEY 时不签发快照且更新失败关闭。v1 快照拒收；APP_KEY 轮换使已有 v2 快照失效，客户端必须重读。不新增生产密钥配置，也不要求本次部署轮换 APP_KEY。
+
+仅默认连接开放 update；快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 读取都必须有 read scope（含 allow_all）；write scope 不隐含 read。

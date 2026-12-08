@@ -21,36 +21,79 @@ use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
  * different orderings is what let a rotation, a replay and a direct PAT delete
  * deadlock or resurrect each other.
  *
- * Every mutation therefore takes the SAME first lock (the chain row), then the
- * OAuth token rows, then the backing PATs. refresh() acquires them in this same
- * order, so a rotation and a revocation serialise instead of deadlocking.
+ * Transactional external deletes pre-lock the chain row before the PAT delete;
+ * autocommit deletes finish the DELETE statement before `deleted` takes the chain.
+ * Internal mutation and refresh() take the chain row first, so overlapping
+ * transactions serialise instead of deadlocking.
  *
  * Two entry points are deliberately distinct:
  *  - revokeChain()/revokeAccessTokenId(): the *internal* paths used by replay
  *    detection and refresh rotation. They delete the backing PAT through a
  *    scoped re-entrancy guard (deletePat()) that suppresses ONLY this package's
- *    deleting listener while every host observer / audit event still fires.
+ *    deleted listener while every host observer / audit event still fires.
  *  - revokeChainForDeletedPat(): the *external* path invoked by the Sanctum
- *    deleting listener when a PAT is removed directly. It ends the whole chain
+ *    deleted listener when a PAT is removed directly. It ends the whole chain
  *    so a rotated refresh token cannot resurrect access.
  *
  * Mass / quiet deletes bypass Eloquent model events entirely, so the listener
  * never fires for them; refresh() independently verifies the backing PAT still
  * exists and belongs to the same principal, which covers that case.
+ *
+ * Contract: this package guarantees the lock order only for its own rows
+ * (chain -> token rows -> PAT). A host observer registered on the same model
+ * events must not acquire a conflicting lock on cmf_agent_oauth_chains/tokens
+ * before this package's deleting listener; such a host-owned cycle is outside
+ * this package's guarantee and must be ordered by the host.
  */
 final class AuthorizationRevoker
 {
-    /**
-     * 仅抑制本模块的 deleting/deleted 监听器，保留宿主全部 observer / 审计事件。
-     *
-     * 内部撤销/轮换删除底层 PAT 时，若再触发本模块监听器会递归撤销整条链；用这个
-     * 进程内计数做“显式重入标记”，而不是绕过 Eloquent 事件。
-     */
-    private static int $suppressDeletingListener = 0;
+    /** @var array<string, int> Exact internal deletion targets, nested calls reference-counted. */
+    private static array $internalDeletes = [];
 
-    public static function suppressesDeletingListener(): bool
+    /** @var null|\Closure(PersonalAccessToken): void */
+    public static ?\Closure $prelockTestHook = null;
+
+    private static function target(PersonalAccessToken $token): string
     {
-        return self::$suppressDeletingListener > 0;
+        return $token->getConnection()->getName().'|'.$token->getTable().'|'.(string) $token->getKey();
+    }
+
+    public static function suppressesDeletingListener(PersonalAccessToken $token): bool
+    {
+        return isset(self::$internalDeletes[self::target($token)]);
+    }
+
+    /**
+     * Pre-lock only inside an existing transaction (including deleteOrFail's transaction).
+     * No cross-event transaction is created: veto/exception leaves no package-owned transaction.
+     * Without an outer transaction, DELETE releases its statement locks before `deleted` runs.
+     */
+    public function prelockForDeletingPat(PersonalAccessToken $token): void
+    {
+        $connection = $token->getConnection();
+        $chainModel = new OAuthChain;
+        $rowModel = new OAuthToken;
+
+        if ($connection !== $chainModel->getConnection() || $connection !== $rowModel->getConnection()) {
+            throw new RuntimeException('PAT 与 OAuth 授权必须使用同一数据库连接。');
+        }
+
+        if ($connection->transactionLevel() === 0) {
+            return;
+        }
+
+        if (self::$prelockTestHook !== null) {
+            (self::$prelockTestHook)($token);
+        }
+
+        // Mapping is append-only for this PAT: rotation creates a NEW PAT/OAuth row;
+        // it never moves an existing PAT to a different chain. Re-read chain state under lock.
+        $ids = OAuthToken::query()->where('access_token_id', $token->getKey())
+            ->pluck('chain_id')->filter()->unique()->sort()->values();
+
+        foreach ($ids as $id) {
+            OAuthChain::query()->where('chain_id', $id)->lockForUpdate()->first();
+        }
     }
 
     /** Revoke every token issued under one authorization chain (all rotations). */
@@ -77,7 +120,7 @@ final class AuthorizationRevoker
                     continue;
                 }
 
-                // 3. Delete the backing PAT through the dedicated event-free path so
+                // 3. Delete the backing PAT through the model-event path with exact-target suppression so
                 //    this controlled revocation cannot recurse through the listener.
                 $this->deletePat($row->access_token_id);
 
@@ -145,14 +188,17 @@ final class AuthorizationRevoker
             return;
         }
 
-        self::$suppressDeletingListener++;
+        $target = self::target($pat);
+        self::$internalDeletes[$target] = (self::$internalDeletes[$target] ?? 0) + 1;
 
         try {
             if ($pat->delete() === false) {
                 throw new RuntimeException('删除底层访问令牌被宿主观察者拒绝，已中止撤销。');
             }
         } finally {
-            self::$suppressDeletingListener--;
+            if (--self::$internalDeletes[$target] === 0) {
+                unset(self::$internalDeletes[$target]);
+            }
         }
     }
 }

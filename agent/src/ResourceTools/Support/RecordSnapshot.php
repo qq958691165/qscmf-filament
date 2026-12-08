@@ -20,15 +20,15 @@ use Throwable;
  * 边界：只覆盖当前记录本身的原始字段（getAttributes），不覆盖关联模型的变化；
  * 本包不宣称关联变化会触发冲突。需要关联一致性时请由业务层自行校验。
  *
- * 规范化规则（v1）：
+ * 规范化规则（v2，APP_KEY 域分离 HMAC）：
  *  - 只读模型原始属性（getAttributes），忽略内部版本列 __agent_version；
  *  - 标量原样参与，日期统一 ISO8601 ATOM，枚举取底层值，数组按键递归规范化；
- *  - 键名 ksort 后 json_encode 固定选项，再 sha256；任何无法安全规范化的值返回 null，
+ *  - 键名 ksort 后 json_encode 固定选项，再 HMAC-SHA256；任何无法安全规范化的值返回 null，
  *    调用方必须据此保守拒绝（fail-closed）。
  */
 final class RecordSnapshot
 {
-    public const PREFIX = 'v1';
+    public const PREFIX = 'v2';
 
     /** @var list<string> */
     private const IGNORED_ATTRIBUTES = ['__agent_version'];
@@ -67,12 +67,30 @@ final class RecordSnapshot
             return null;
         }
 
-        return self::PREFIX.':'.hash('sha256', $json);
+        $key = config('app.key');
+        $cipher = (string) config('app.cipher', 'AES-256-CBC');
+
+        if (! is_string($key) || $key === '') {
+            return null;
+        }
+
+        if (str_starts_with($key, 'base64:')) {
+            $key = base64_decode(substr($key, 7), true);
+        }
+
+        if (! is_string($key) || ! \Illuminate\Encryption\Encrypter::supported($key, $cipher)) {
+            return null;
+        }
+
+        // Domain separation: never use the application's encryption key directly as a snapshot MAC key.
+        $macKey = hash_hmac('sha256', 'cmf-agent:record-snapshot:v2', $key, true);
+
+        return self::PREFIX.':'.hash_hmac('sha256', $json, $macKey);
     }
 
     public static function isValid(?string $snapshot): bool
     {
-        return is_string($snapshot) && preg_match('/^v1:[0-9a-f]{64}$/', $snapshot) === 1;
+        return is_string($snapshot) && preg_match('/^v2:[0-9a-f]{64}$/', $snapshot) === 1;
     }
 
     /** @return array{bool, mixed} */

@@ -328,3 +328,14 @@ php artisan route:list --path=mcp -v
 默认配置下列表里没有 `POST mcp`。启用 `enable_packstub_mcp` 且 Packstub 的 `AGENT_MCP_ENABLED` 开关也开启时，应看到 `POST mcp` 和 `AuthorizeMcpAccess` 中间件。
 
 租户路径说明：当 MCP 路径含 `{tenant}` 时，两处说明页均不提供 URL、命令或提示词，也不引导用户去面板取地址。请联系管理员核实该部署的工作区 MCP 支持并获取已验证的配置；不得自行猜测标识。本轮仅修正提示，不扩展租户授权或 MCP 能力。
+
+
+## update 客户端并发契约（snapshot v2）
+
+1. 先调用同一资源的 get/list，取得目标记录 ID 和 `snapshot`；缺快照时不得更新。
+2. update 必须提交非 null 字符串 `expected_snapshot`，值为本次读取的完整 snapshot，连同 ID 和本次要修改的字段。`version` / 时间校验为可选附加条件，不能代替 snapshot。
+3. 若返回冲突或格式失效，应重新 get/list，展示最新内容、重新确认修改后再提交；不得仅循环重放旧请求。
+
+v2 使用现有 APP_KEY 域分离派生 HMAC-SHA256，完整主表原始字段（含 hidden/bypass）继续参与变化检测，但不输出这些字段。缺失或非法 APP_KEY 时不签发快照且更新失败关闭。v1 快照拒收；APP_KEY 轮换使已有 v2 快照失效，客户端必须重读。不新增生产密钥配置，也不要求本次部署轮换 APP_KEY。
+
+仅默认连接开放 update；快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 读取都必须有 read scope（含 allow_all）；write scope 不隐含 read。
