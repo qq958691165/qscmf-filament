@@ -10,6 +10,7 @@ use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Laravel\Mcp\Request;
 use Quansitech\Cmf\Agent\CmfAgentTool;
@@ -33,7 +34,9 @@ abstract class ResourceAgentTool extends CmfAgentTool
 
     public function shouldRegister(): bool
     {
-        if ($this->resourceIsExcluded() || (($this instanceof ResourceGetTool || $this instanceof ResourceUpdateTool) && ! $this->keyIsInteger())) {
+        if ($this->resourceIsExcluded()
+            || (($this instanceof ResourceGetTool || $this instanceof ResourceUpdateTool) && ! $this->keyIsInteger())
+            || ($this instanceof ResourceUpdateTool && ! $this->resourceIsOnDefaultConnection())) {
             return false;
         }
 
@@ -108,6 +111,11 @@ abstract class ResourceAgentTool extends CmfAgentTool
         // 调用期双重检查：即使令牌早于 exclude 配置下发，也在执行入口拒绝被排除的资源。
         if ($this->resourceIsExcluded() || (($this instanceof ResourceGetTool || $this instanceof ResourceUpdateTool) && ! $this->keyIsInteger())) {
             throw new ToolRejection('该资源未对 Agent 开放。');
+        }
+
+        // 非默认连接资源不开放 update；即使缓存了旧工具描述或旧授权，也在执行入口 fail closed。
+        if ($this instanceof ResourceUpdateTool && ! $this->resourceIsOnDefaultConnection()) {
+            throw new ToolRejection('该资源不在默认数据库连接，Agent 更新工具未开放。');
         }
 
         $actor = auth()->user();
@@ -595,7 +603,35 @@ abstract class ResourceAgentTool extends CmfAgentTool
      */
     protected function versionIncluded(): bool
     {
-        return (bool) config('cmf-agent.resource_tools.write_tools.enabled', false);
+        return $this->snapshotIncluded();
+    }
+
+    /**
+     * 只有“默认连接 + 本资源启用了 update”才需要并发版本/快照：
+     * 非默认连接资源不开放 update，list/get 保持只读，且绝不因其他资源开启写能力而访问版本表。
+     */
+    protected function snapshotIncluded(): bool
+    {
+        return (bool) config('cmf-agent.resource_tools.write_tools.enabled', false)
+            && in_array('update', $this->options()->tools, true)
+            && $this->resourceIsOnDefaultConnection();
+    }
+
+    protected function resourceIsOnDefaultConnection(): bool
+    {
+        try {
+            $connection = static::$resource::getEloquentQuery()->getConnection()->getName();
+        } catch (Throwable) {
+            return false;
+        }
+
+        return $connection === DB::getDefaultConnection();
+    }
+
+    /** 当前记录的并发快照（规范化哈希）；无法安全计算时返回 null（调用方必须保守拒绝）。 */
+    protected function recordSnapshot(Model $record): ?string
+    {
+        return \Quansitech\Cmf\Agent\ResourceTools\Support\RecordSnapshot::for($record);
     }
 
     protected function options(): ResourceToolOptions

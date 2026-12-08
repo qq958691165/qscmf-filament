@@ -69,15 +69,20 @@
                 @if (! empty($readTools))
                     <div class="group">
                         <h2>{{ __('Read-only tools this client may use') }}</h2>
-                        @foreach ($readTools as $name => $meta)
-                            <label class="tool">
-                                <input type="checkbox" name="tools[]" value="{{ $name }}" checked>
-                                <span class="meta">
-                                    <strong>{{ $meta['title'] }}</strong>
-                                    <span>{{ $meta['description'] }}</span>
-                                </span>
-                            </label>
-                        @endforeach
+                        @unless ($wantsRead)
+                            <p class="muted">{{ __('Read access was not requested, so read-only tools cannot be granted for this client.') }}</p>
+                        @endunless
+                        <fieldset @unless ($wantsRead) disabled @endunless style="border:0;padding:0;margin:0;">
+                            @foreach ($readTools as $name => $meta)
+                                <label class="tool">
+                                    <input type="checkbox" name="tools[]" value="{{ $name }}" @checked($wantsRead)>
+                                    <span class="meta">
+                                        <strong>{{ $meta['title'] }}</strong>
+                                        <span>{{ $meta['description'] }}</span>
+                                    </span>
+                                </label>
+                            @endforeach
+                        </fieldset>
                     </div>
                 @endif
 
@@ -106,8 +111,14 @@
                     <label class="tool all">
                         <input type="checkbox" name="allow_all" value="1">
                         <span class="meta">
-                            <strong>{{ __('Allow every tool my role permits') }}</strong>
-                            <span>{{ __('When checked, this client may use every tool your role allows, including ones added later.') }}</span>
+                            @if ($wantsRead && ! $wantsWrite)
+                                <strong>{{ __('Allow every read-only tool my role permits') }}</strong>
+                            @elseif (! $wantsRead && $wantsWrite)
+                                <strong>{{ __('Allow every write tool my role permits') }}</strong>
+                            @else
+                                <strong>{{ __('Allow every tool my role permits') }}</strong>
+                            @endif
+                            <span>{{ __('When checked, this client may use every tool your role allows within the scopes above, including ones added later.') }}</span>
                         </span>
                     </label>
                 </div>

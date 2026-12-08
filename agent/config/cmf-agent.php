@@ -76,10 +76,10 @@ return [
     | Resource tools
     |--------------------------------------------------------------------------
     |
-    | When enabled, every Filament resource visible on the panel gets read-only
-    | "list" and "get" tools generated for it, gated by the panel's own viewAny
-    | / view abilities. Off by default: a resource tool is a capability, so a
-    | deployment opts in.
+    | When enabled, every resource in the whitelisted resources list below gets
+    | read-only "list" and "get" tools generated for it, gated by the panel's
+    | own viewAny / view abilities. Off by default: a resource tool is a
+    | capability, so a deployment opts in.
     |
     |  resources      explicit whitelist of resource classes to generate tools
     |                 for. [] = an explicit empty whitelist (generate nothing);

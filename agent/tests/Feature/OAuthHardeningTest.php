@@ -386,4 +386,111 @@ final class OAuthHardeningTest extends TestCase
             'params' => [],
         ], $headers);
     }
+    /**
+     * 临时注册 deleting 监听器并在结束后恢复原有监听器，避免污染同进程后续用例。
+     *
+     * @param  callable(): mixed  $fn
+     */
+    private function withTemporaryDeletingListener(callable $listener, callable $fn): mixed
+    {
+        $dispatcher = PersonalAccessToken::getEventDispatcher();
+        $event = 'eloquent.deleting: '.PersonalAccessToken::class;
+        $before = $dispatcher->getListeners($event);
+
+        $dispatcher->listen($event, $listener);
+
+        try {
+            return $fn();
+        } finally {
+            $dispatcher->forget($event);
+
+            foreach ($before as $original) {
+                $dispatcher->listen($event, $original);
+            }
+        }
+    }
+
+    private function oauthReadToken(): array
+    {
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $code = $this->approve($client, $challenge, 'read offline_access');
+        $token = $this->exchange($client, $code, $verifier)->assertOk();
+
+        $access = (string) $token->json('access_token');
+        [$id] = explode('|', $access, 2);
+
+        return [$client, (int) $id, (string) $token->json('refresh_token')];
+    }
+
+    public function test_later_deleting_listener_returning_false_leaves_pat_and_chain_intact(): void
+    {
+        [$client, $id, $refresh] = $this->oauthReadToken();
+        $pat = PersonalAccessToken::query()->findOrFail($id);
+        $targetId = (int) $pat->getKey();
+
+        $deleted = $this->withTemporaryDeletingListener(
+            static fn (PersonalAccessToken $token): bool => (int) $token->getKey() !== $targetId,
+            static fn (): bool => $pat->delete(),
+        );
+
+        // 后续 deleting 监听器返回 false：PAT 不得被删除，链路也不得被撤销。
+        $this->assertFalse($deleted);
+        $this->assertNotNull(PersonalAccessToken::query()->find($targetId));
+        $this->refresh($client, $refresh)->assertOk();
+    }
+
+    public function test_later_deleting_listener_throwing_aborts_delete_without_revoking_chain(): void
+    {
+        [$client, $id, $refresh] = $this->oauthReadToken();
+        $pat = PersonalAccessToken::query()->findOrFail($id);
+        $targetId = (int) $pat->getKey();
+
+        try {
+            $this->withTemporaryDeletingListener(
+                static function (PersonalAccessToken $token) use ($targetId): void {
+                    if ((int) $token->getKey() === $targetId) {
+                        throw new \RuntimeException('host observer refused delete');
+                    }
+                },
+                static fn (): bool => $pat->delete(),
+            );
+            $this->fail('后续 deleting 监听器抛错时 delete() 应抛出而非静默成功。');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('host observer refused delete', $e->getMessage());
+        }
+
+        // 原 PAT 必须仍在，refresh 链保持可用（未被提前撤销）。
+        $this->assertNotNull(PersonalAccessToken::query()->find($targetId));
+        $this->refresh($client, $refresh)->assertOk();
+    }
+
+    public function test_later_deleting_listener_can_still_read_current_pat_before_deletion(): void
+    {
+        [$client, $id, $refresh] = $this->oauthReadToken();
+        $pat = PersonalAccessToken::query()->findOrFail($id);
+        $targetId = (int) $pat->getKey();
+        $readableFromLaterListener = null;
+
+        $this->withTemporaryDeletingListener(
+            static function (PersonalAccessToken $token) use (&$readableFromLaterListener, $targetId): bool {
+                if ((int) $token->getKey() === $targetId) {
+                    $readableFromLaterListener = PersonalAccessToken::query()->find($targetId);
+                }
+
+                return true;
+            },
+            static fn (): bool => $pat->delete(),
+        );
+
+        // 物理删除必须发生在宿主全部 deleting 监听器之后：后续监听器仍能读到当前 PAT。
+        $this->assertInstanceOf(PersonalAccessToken::class, $readableFromLaterListener);
+        $this->assertNull(PersonalAccessToken::query()->find($targetId));
+
+        // 删除成功后本模块监听器才撤销链路。
+        $this->refresh($client, $refresh)->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
+    }
+
 }

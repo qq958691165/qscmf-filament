@@ -117,8 +117,15 @@ final class CmfAgentServiceProvider extends ServiceProvider
 
         // A backing Sanctum token being deleted directly (agent access page, manual
         // or programmatic single delete) must end the OAuth grant it backs, so the
-        // refresh chain cannot resurrect it. We listen on `deleting` because at that
-        // point access_token_id is still set.
+        // refresh chain cannot resurrect it. Registered on `deleted`, i.e. only after
+        // the model delete has actually succeeded: if a later `deleting` listener
+        // returns false or throws, the original PAT is NOT deleted and this listener
+        // never runs — so we can no longer revoke the chain while leaving the PAT
+        // alive behind a removed grant (review 6223049531 item 1).
+        //
+        // Internal chain revocation / rotation deletes PATs through the model too,
+        // but sets AuthorizationRevoker's re-entrancy guard so this listener (and only
+        // this listener) is skipped; host observers and audit events still fire.
         //
         // The revoker is chain-aware and takes the same locks as refresh/replay. A
         // mass/quiet delete bypasses model events, so refresh() independently verifies
@@ -127,9 +134,13 @@ final class CmfAgentServiceProvider extends ServiceProvider
         //
         // Only a host that never installed the OAuth tables is tolerated (tokens must
         // still be deletable there). Every other failure — connection, permissions, a
-        // broken linkage write — is logged and rethrown so the delete aborts instead
-        // of silently leaving a live refresh chain behind a removed access token.
-        PersonalAccessToken::deleting(static function (PersonalAccessToken $token): void {
+        // broken linkage write — is logged and rethrown so the caller learns the grant
+        // could not be revoked (the PAT itself is already gone at this point).
+        PersonalAccessToken::deleted(static function (PersonalAccessToken $token): void {
+            if (\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::suppressesDeletingListener()) {
+                return;
+            }
+
             try {
                 app(\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class)->revokeChainForDeletedPat($token);
             } catch (\Illuminate\Database\QueryException $exception) {
@@ -137,11 +148,11 @@ final class CmfAgentServiceProvider extends ServiceProvider
                     return;
                 }
 
-                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败，已中止删除。', ['exception_type' => $exception::class]);
+                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败。', ['exception_type' => $exception::class]);
 
                 throw $exception;
             } catch (Throwable $exception) {
-                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败，已中止删除。', ['exception_type' => $exception::class]);
+                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败。', ['exception_type' => $exception::class]);
 
                 throw $exception;
             }

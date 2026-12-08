@@ -89,8 +89,14 @@ final class McpAuthorizationTest extends TestCase
 
         $this->mcp($readToken)->assertOk()->assertJsonPath('result.tools.0.name', 'registered_test_tool')->assertJsonCount(2, 'result.tools')->assertJsonPath('result.tools.1.name', 'search-knowledge-base');
         $this->mcp($readToken, 'failing_test_tool')->assertStatus(400)->assertJsonPath('error.message', 'Tool [failing_test_tool] not found.');
-        $this->mcp($scopedToken, 'registered_test_tool')->assertOk()->assertJsonPath('result.isError', false);
+        // read 与 write 独立：write-only 令牌看不到、也调不到只读工具。
+        $this->mcp($scopedToken, 'registered_test_tool')->assertStatus(400);
         $this->mcp($scopedToken, 'failing_test_tool')->assertStatus(400);
+        // read-only 令牌不能调用写工具。
+        $this->mcp($readToken, 'writing_test_tool')->assertStatus(400);
+        // 同时具备 read+write 的令牌可按各自权限调用只读工具。
+        $bothToken = $actor->createToken('Both', ['read', 'write', 'tool:registered_test_tool'])->plainTextToken;
+        $this->mcp($bothToken, 'registered_test_tool')->assertOk()->assertJsonPath('result.isError', false);
     }
 
     public function test_mcp_middleware_rejects_unsupported_panel_and_stale_route(): void

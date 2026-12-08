@@ -63,6 +63,9 @@ abstract class ResourceWriteTool extends ResourceAgentTool
                 ->min(0)
                 ->nullable()
                 ->title('期望的并发版本（可选，来自上次读取的 version，用于乐观锁）');
+            $properties['expected_snapshot'] = $schema->string()
+                ->nullable()
+                ->title('调用方读取时的记录快照（必填，来自 get/list 的 snapshot，用于检测任何非 Agent 写入）');
         }
 
         return $properties;
@@ -222,11 +225,21 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             }
         }
 
+        // 调用方读取时的记录快照（并发主令牌）：普通 Filament / Eloquent / 队列写入不会推进版本表，
+        // 只有该快照能在记录锁内检测到它们。缺失或格式非法一律拒绝，绝不退化成“无并发条件”。
+        $rawSnapshot = $request->get('expected_snapshot');
+
+        if (! is_string($rawSnapshot) || ! \Quansitech\Cmf\Agent\ResourceTools\Support\RecordSnapshot::isValid(trim($rawSnapshot))) {
+            throw new ToolRejection('并发条件 expected_snapshot 缺失或格式不合法，请先通过 get/list 读取后再更新。');
+        }
+
+        $expectedSnapshot = trim($rawSnapshot);
+
         // 从同一资源查询取连接，并在该连接上开事务 + 行锁，避免查询/锁与事务跨连接分离。
         $query = static::$resource::getEloquentQuery();
         $connection = $query->getConnection()->getName();
 
-        return DB::connection($connection)->transaction(function () use ($request, $actor, $id, $expected, $expectedVersion, $query): array {
+        return DB::connection($connection)->transaction(function () use ($request, $actor, $id, $expected, $expectedVersion, $expectedSnapshot, $query): array {
             $record = $query->lockForUpdate()->find($id);
 
             if (! $record instanceof Model) {
@@ -246,6 +259,18 @@ abstract class ResourceWriteTool extends ResourceAgentTool
                 throw new ToolRejection('无权修改该记录。');
             }
 
+            // 记录锁内比较调用方读取时的快照与当前状态：任何非 Agent 写入只要改变了业务字段，
+            // 旧快照必然冲突；快照无法计算时保守拒绝。
+            $currentSnapshot = $this->recordSnapshot($record);
+
+            if ($currentSnapshot === null) {
+                throw new ToolRejection('无法计算记录快照，已保守拒绝更新。');
+            }
+
+            if (! hash_equals($expectedSnapshot, $currentSnapshot)) {
+                throw new ToolRejection('记录已被他人修改，请重新读取后再试。');
+            }
+
             // 并发校验优先级：expected_version（整数令牌，推荐）为主；expected_updated_at 仅作可选真实时间强校验。
             $currentVersion = $this->versionStore()->current($record);
 
@@ -261,7 +286,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
 
             // 可写集合按“实际操作 + 当前记录”计算（用于校验与脏字段检查的允许集合）。
             $allowed = array_keys($this->writableFields($record));
-            $data = $this->payload($request, $record, ['id', 'expected_updated_at', 'expected_version']);
+            $data = $this->payload($request, $record, ['id', 'expected_updated_at', 'expected_snapshot', 'expected_version']);
 
             $record->fill($data);
             $this->assertDirtyWithinWhitelist($record, $allowed);
@@ -344,6 +369,14 @@ abstract class ResourceWriteTool extends ResourceAgentTool
 
         if ($keyAllowed) {
             $response['version'] = $this->versionStore()->current($written);
+        }
+
+        if ($this->snapshotIncluded()) {
+            $snapshot = $this->recordSnapshot($fresh instanceof Model ? $fresh : $written);
+
+            if ($snapshot !== null) {
+                $response['snapshot'] = $snapshot;
+            }
         }
 
         // 写后记录不在资源查询范围内（软删/租户/全局 scope 等）：只回写入状态，
@@ -868,9 +901,26 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             return '新建'.$label.'：'.($parts === [] ? '（无字段）' : implode('，', $parts));
         }
 
+        // 主键被 columns_bypass 保护时，摘要不得回显主键值（连调用方传入的 id 也不回显）。
+        $keyName = $this->recordKeyName();
+
+        if ($keyName !== null && $this->options()->columnsBypassHits($keyName)) {
+            return '修改'.$label.'：'.($parts === [] ? '（无字段）' : implode('，', $parts));
+        }
+
         $id = $arguments['id'] ?? '?';
 
         return '修改'.$label.' #'.$id.'：'.($parts === [] ? '（无字段）' : implode('，', $parts));
+    }
+
+    /** 当前资源模型的主键名；无法解析返回 null。 */
+    private function recordKeyName(): ?string
+    {
+        try {
+            return static::$resource::getEloquentQuery()->getModel()->getKeyName() ?: 'id';
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     public function preview(array $arguments): array

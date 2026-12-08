@@ -492,17 +492,16 @@ final class ResourceToolsTest extends TestCase
             ->assertJsonPath('result.content.0.text', '无权查看该记录。');
     }
 
-    public function test_mcp_write_only_token_may_use_read_only_generated_tool(): void
+    public function test_mcp_write_only_token_cannot_list_or_call_read_only_generated_tool(): void
     {
-        // 生成工具均为只读（IsReadOnly），不需要 write 能力；write-only 令牌也能列出并调用。
+        // read 与 write 相互独立：write-only 令牌不能列出或调用只读生成工具。
         $actor = $this->actor();
         $token = $actor->createToken('Write', ['write'])->plainTextToken;
         $slug = ResourceToolRegistry::toolNamePrefix(TableTestResource::class);
 
-        $this->assertContains($slug.'_list', $this->mcpToolNames($this->listMcpTools($token)->assertOk()));
+        $this->assertNotContains($slug.'_list', $this->mcpToolNames($this->listMcpTools($token)->assertOk()));
 
-        $this->callMcpTool($token, $slug.'_list', ['page' => 1])
-            ->assertOk()->assertJsonPath('result.isError', false);
+        $this->callMcpTool($token, $slug.'_list', ['page' => 1])->assertStatus(400);
     }
 
     // ---------------------------------------------------------------------
@@ -953,6 +952,37 @@ final class ResourceToolsTest extends TestCase
 
         $this->assertSame(3, $options->perPageMax, '全局 per_page_max 应压过资源级上限');
         $this->assertSame(3, $options->resolvePerPage(999));
+    }
+
+    public function test_resource_discovery_isolates_one_throwing_resource_and_keeps_healthy_one(): void
+    {
+        config([
+            'cmf-agent.resource_tools.enabled' => true,
+            'cmf-agent.resource_tools.write_tools.enabled' => true,
+            'cmf-agent.resource_tools.resources' => [
+                \Quansitech\Cmf\Agent\Tests\Fixtures\Resources\ThrowingQueryTestResource::class => ['tools' => ['list', 'get', 'update']],
+                TableTestResource::class => ['tools' => ['list', 'get']],
+            ],
+        ]);
+        ResourceToolRegistry::flush();
+
+        try {
+            $registry = app(ResourceToolRegistry::class);
+            $classes = $registry->toolClasses(true);
+            $names = array_map(static fn (string $class): string => (new $class)->name(), $classes);
+
+            $healthy = ResourceToolRegistry::toolNamePrefix(TableTestResource::class);
+            $broken = ResourceToolRegistry::toolNamePrefix(\Quansitech\Cmf\Agent\Tests\Fixtures\Resources\ThrowingQueryTestResource::class);
+
+            // 健康资源必须照常发现，不因另一个资源查询抛错而整体消失。
+            $this->assertContains($healthy.'_list', $names);
+            $this->assertContains($healthy.'_get', $names);
+            // 抛错资源无法安全判定主键，只跳过它的 get/update，不连累其它资源。
+            $this->assertNotContains($broken.'_get', $names);
+            $this->assertNotContains($broken.'_update', $names);
+        } finally {
+            ResourceToolRegistry::flush();
+        }
     }
 
 }

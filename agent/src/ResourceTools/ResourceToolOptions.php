@@ -87,10 +87,24 @@ final class ResourceToolOptions
             }
         }
 
-        $allowedFilters = array_values(array_filter(
-            array_map('strval', (array) ($config['allowed_filters'] ?? [])),
-            static fn (string $field): bool => $field !== '',
-        ));
+        // columns_bypass 先解析，供 allowed_filters 与后续所有出口统一排除（被 bypass 的字段不可过滤）。
+        // 全局 resource_tools.columns_bypass 与资源级 columns_bypass 合并生效。
+        $columnsBypass = array_values(array_unique(array_merge(
+            self::stringList(config('cmf-agent.resource_tools.columns_bypass', [])),
+            self::stringList($config['columns_bypass'] ?? []),
+        )));
+
+        $allowedFilters = [];
+
+        foreach (self::stringList($config['allowed_filters'] ?? []) as $field) {
+            if (self::pathHitsColumnsBypass($columnsBypass, $field)) {
+                Log::warning("资源工具过滤字段 [{$field}] 命中 columns_bypass，已从 allowed_filters 移除。");
+
+                continue;
+            }
+
+            $allowedFilters[] = $field;
+        }
 
         // 分页上限取 min(硬上限 50, 全局 per_page_max, 资源级 per_page_max)。
         $globalMax = self::normalizePageMax(config('cmf-agent.resource_tools.per_page_max', self::HARD_PER_PAGE_MAX));
@@ -129,13 +143,6 @@ final class ResourceToolOptions
                 $fieldDescriptions[$field] = $description;
             }
         }
-
-        // columns_bypass：按点号分层的字段路径，任何一段命中即永不输出、永不可写（每个出口都校验）。
-        // 全局 resource_tools.columns_bypass 与资源级 columns_bypass 合并生效（全局承诺对每个资源都成立）。
-        $columnsBypass = array_values(array_unique(array_merge(
-            self::stringList(config('cmf-agent.resource_tools.columns_bypass', [])),
-            self::stringList($config['columns_bypass'] ?? []),
-        )));
 
         // 同一字段既被 locked 又被显式 include/白名单点名时 locked 永远优先；只记 warning，不抛错。
         $conflicts = array_unique(array_merge(
@@ -640,7 +647,17 @@ final class ResourceToolOptions
      */
     public function columnsBypassHits(string $path): bool
     {
-        if ($this->columnsBypass === []) {
+        return self::pathHitsColumnsBypass($this->columnsBypass, $path);
+    }
+
+    /**
+     * 静态版本：供 allowed_filters 解析等静态上下文复用同一命中规则。
+     *
+     * @param  list<string>  $bypassList
+     */
+    public static function pathHitsColumnsBypass(array $bypassList, string $path): bool
+    {
+        if ($bypassList === []) {
             return false;
         }
 
@@ -650,7 +667,7 @@ final class ResourceToolOptions
             return false;
         }
 
-        foreach ($this->columnsBypass as $bypass) {
+        foreach ($bypassList as $bypass) {
             $needle = array_values(array_filter(array_map('strtolower', explode('.', (string) $bypass)), static fn (string $s): bool => $s !== ''));
             $n = count($needle);
 

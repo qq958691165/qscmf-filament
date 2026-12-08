@@ -6,6 +6,7 @@ namespace Quansitech\Cmf\Agent\OAuth;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 use Laravel\Sanctum\PersonalAccessToken;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
@@ -26,10 +27,9 @@ use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
  *
  * Two entry points are deliberately distinct:
  *  - revokeChain()/revokeAccessTokenId(): the *internal* paths used by replay
- *    detection and refresh rotation. They delete the backing PAT through the
- *    event-free mass-delete path (deletePat()), so they never re-enter the
- *    Sanctum "deleting" listener that would otherwise revoke the whole chain
- *    while a fresh rotation is being minted.
+ *    detection and refresh rotation. They delete the backing PAT through a
+ *    scoped re-entrancy guard (deletePat()) that suppresses ONLY this package's
+ *    deleting listener while every host observer / audit event still fires.
  *  - revokeChainForDeletedPat(): the *external* path invoked by the Sanctum
  *    deleting listener when a PAT is removed directly. It ends the whole chain
  *    so a rotated refresh token cannot resurrect access.
@@ -40,6 +40,19 @@ use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
  */
 final class AuthorizationRevoker
 {
+    /**
+     * 仅抑制本模块的 deleting/deleted 监听器，保留宿主全部 observer / 审计事件。
+     *
+     * 内部撤销/轮换删除底层 PAT 时，若再触发本模块监听器会递归撤销整条链；用这个
+     * 进程内计数做“显式重入标记”，而不是绕过 Eloquent 事件。
+     */
+    private static int $suppressDeletingListener = 0;
+
+    public static function suppressesDeletingListener(): bool
+    {
+        return self::$suppressDeletingListener > 0;
+    }
+
     /** Revoke every token issued under one authorization chain (all rotations). */
     public function revokeChain(?string $chainId): void
     {
@@ -115,9 +128,10 @@ final class AuthorizationRevoker
     }
 
     /**
-     * Delete a personal access token through a mass query, bypassing Eloquent model
-     * events. This is what keeps the internal rotation/revocation paths out of the
-     * Sanctum "deleting" listener (which is only for external deletes).
+     * Delete a personal access token through the model so host observers / audit
+     * events still fire, while suppressing ONLY this package's listener via the
+     * re-entrancy guard. A refused delete (false) aborts the revocation instead of
+     * silently leaving a live refresh chain behind a removed access token.
      */
     private function deletePat(?int $accessTokenId): void
     {
@@ -125,8 +139,20 @@ final class AuthorizationRevoker
             return;
         }
 
-        DB::table((new PersonalAccessToken)->getTable())
-            ->where('id', $accessTokenId)
-            ->delete();
+        $pat = PersonalAccessToken::query()->find($accessTokenId);
+
+        if (! $pat instanceof PersonalAccessToken) {
+            return;
+        }
+
+        self::$suppressDeletingListener++;
+
+        try {
+            if ($pat->delete() === false) {
+                throw new RuntimeException('删除底层访问令牌被宿主观察者拒绝，已中止撤销。');
+            }
+        } finally {
+            self::$suppressDeletingListener--;
+        }
     }
 }

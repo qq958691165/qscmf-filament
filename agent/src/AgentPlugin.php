@@ -222,7 +222,9 @@ final class AgentPlugin implements Plugin
         try {
             return ResourceToolRegistry::make($panel)->toolClasses($allowUndiscoveredPanel);
         } catch (Throwable $exception) {
-            Log::warning('CMF 资源工具生成失败，已跳过。', ['exception_type' => $exception::class]);
+            // 单资源/单工具失败已由 ResourceToolRegistry 内部逐项隔离；走到这里说明是
+            // 生成链路的整体性异常，只记录而不让面板启动失败。
+            Log::warning('CMF 资源工具整体生成失败，已跳过（单资源异常已在 Registry 内隔离）。', ['exception_type' => $exception::class]);
 
             return [];
         }

@@ -228,7 +228,7 @@ CMF 助手和 Packstub MCP 的内置 `tools/call` 使用同一套工具响应处
 工具是否算写入工具，不由它写在 `tools` 还是 `extra.cmf-agent.tools` 决定，而是看工具类上有没有 `#[IsReadOnly]`：
 
 - 有 `#[IsReadOnly]`：只读工具，后台对话中可直接执行。
-- 没有该注解：默认按写入工具处理，后台对话会先要求人工批准；外部 MCP 还要求令牌带 `write` 能力，只读令牌的工具列表会隐藏写工具，按名称直接调用会报告找不到该工具。
+- 没有该注解：默认按写入工具处理，后台对话会先要求人工批准；外部 MCP 还要求令牌带 `write` 能力，只读令牌的工具列表会隐藏写工具，按名称直接调用会报告找不到该工具。只读工具要求 `read` 能力；`read` 与 `write` 相互独立，`write` 不再隐含 `read`。
 
 ```php
 use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
@@ -277,7 +277,7 @@ DB::transaction(function () use ($actor, $id, $newTitle, $oldTitle) {
 
 默认 MCP 端点是 `POST /mcp`，OAuth 路由前缀是 `/oauth`，可用配置修改。`/admin/agent-access` 手动令牌页已移除，旧路由/快照有恒拒保护，没有配置可恢复。`Manage:AgentToken` 仍用于 OAuth 授权与 MCP 调用，不是恢复旧页面的权限。
 
-授权令牌使用 Sanctum，能力包括 `read` / `write` 与 `tool:{name}`。将 Bearer token 交由 OAuth 客户端管理，不要把真实令牌粘贴进共享文档。`/mcp` 每次调用仍检查令牌持有人、面板及 `Manage:AgentToken`，要求显式读写能力，拒绝通配 `*` 令牌和仅网页登录会话；工具仍受令牌范围和业务 Policy 约束。外部 MCP 写工具没有聊天中的逐次人工批准弹窗，应只授权必要工具。
+授权令牌使用 Sanctum，能力包括 `read` / `write` 与 `tool:{name}`。将 Bearer token 交由 OAuth 客户端管理，不要把真实令牌粘贴进共享文档。`/mcp` 每次调用仍检查令牌持有人、面板及 `Manage:AgentToken`，拒绝通配 `*` 令牌和仅网页登录会话。`read` 与 `write` 是相互独立的能力：只读工具要求 `read`，写工具要求 `write`，`write` 不再隐含 `read`，同时具备才可各自调用；工具仍受令牌范围和业务 Policy 约束。外部 MCP 写工具没有聊天中的逐次人工批准弹窗，应只授权必要工具。
 
 当前模块的 `AgentPlugin::supportsPanel()` 仅挂载配置指定的非租户面板；不要把租户路径占位符或公开说明页当作租户支持承诺。
 
@@ -293,7 +293,7 @@ DB::transaction(function () use ($actor, $id, $newTitle, $oldTitle) {
 
 - 工具作者可以通过 `$ability` 声明工具级 Gate。省略时，Packstub 不做这项工具级检查。
 - 工具作者负责在 `execute()` 中对业务记录执行 Policy 检查，并在查询中应用数据范围。CMF 不会从工具类自动推断模型或记录权限。
-- 写入工具在聊天中需要人工批准。外部 MCP 需要带 `write` 能力的令牌。两个入口都依赖工具自身的业务授权。
+- 写入工具在聊天中需要人工批准。外部 MCP 的写工具需要带 `write` 能力的令牌，只读工具需要 `read` 能力，二者不互相隐含。两个入口都依赖工具自身的业务授权。
 - 不需要外部 MCP 时，把 `enable_packstub_mcp` 设为 `false`；MCP 与 OAuth 路由受开关保护，说明页显示维护态。
 - `agent_access=false` 阻止新 OAuth 授权同意并使说明页显示维护态（不关闭 token/refresh/revoke 端点）；不是撤销操作，MCP 中间件不检查此键。`oauth.enabled=false` 同样不能当作撤销已有 PAT 的方式。需停止已有客户端时，关闭 MCP 或另行撤销对应令牌。
 - `driver=queue` 时任务在 console 环境执行；若要让模型审计写入，需在宿主的 `config/audit.php` 设置 `'console' => true`，否则建议保持默认 `sync`。

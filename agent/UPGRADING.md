@@ -6,6 +6,7 @@
 
 - 手动 `/admin/agent-access` 签发页永久移除，不提供恢复开关；残留缓存路由和旧 Livewire 快照也被拒绝。此变更是 OAuth-only 产品选择，旧书签和旧操作说明不再适用。
 - 使用公开 `/agent-connect` 或面板 `/admin/agent-guide` 的说明，让支持 OAuth 授权码 + PKCE（S256）的客户端重新发起授权，在面板登录后勾选必要工具和读写范围。地址前缀以实际部署配置为准；不支持 OAuth 的客户端需要升级或替换，不能通过旧签发页取得新令牌。
+- `read` 与 `write` 现在是相互独立的 scope：`write` 不再隐含 `read`。此前按“write 即包含读”迁移的 write-only 客户端必须重新授权并显式申请所需 scope（只读工具需 `read`，写工具需 `write`）；仅持 `write` 的令牌不能调用 list/get，仅持 `read` 的令牌不能调用写工具。
 - 原手动 Sanctum PAT 不因页面移除自动全部失效，也不会自动转成 OAuth 授权链。仍满足当前 MCP 的认证、有效期、显式 read/write、工具范围和 Manage:AgentToken 权限检查者可能继续调用。管理员如需退役它们，应单独识别并撤销对应 PAT，不要清空整个 personal_access_tokens 表。
 - OAuth access token 仍由 Sanctum 承载。正常轮换时客户端必须保存新的 refresh token；旧值重放会触发对应授权链撤销，不能把失败请求无限重试。
 - `agent_access`（env 名仍为 `CMF_AGENT_ACCESS_PAGE`）沿用旧键，但只阻止新授权同意并令说明页显示维护态；它不关闭 token/refresh/revoke 端点，也不撤销现有 PAT。`oauth.enabled=false` 关闭 OAuth 路由（含缓存路由的请求检查），不是 PAT 撤销机制。停止 MCP 调用应关闭 `enable_packstub_mcp` 或撤销具体令牌。

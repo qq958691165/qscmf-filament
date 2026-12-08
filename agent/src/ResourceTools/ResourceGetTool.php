@@ -86,6 +86,10 @@ abstract class ResourceGetTool extends ResourceAgentTool
                 $payload['version'] = (int) ($record->getAttribute('__agent_version') ?? 0);
             }
 
+            if ($this->snapshotIncluded()) {
+                $payload['snapshot'] = $this->recordSnapshot($record);
+            }
+
             return $payload;
         });
     }

@@ -103,6 +103,7 @@ final class AuthorizeController
             'isFirstParty' => $client->is_first_party === true,
             'redirectHost' => $this->host($redirectUri),
             'scopes' => $scopes,
+            'wantsRead' => in_array('read', $scopes, true),
             'wantsWrite' => in_array('write', $scopes, true),
             'scopeString' => implode(' ', $scopes),
             'readTools' => $readTools,
@@ -187,6 +188,13 @@ final class AuthorizeController
             if (! $available[$name]['readOnly'] && ! in_array('write', $scopes, true)) {
                 return $this->redirectWith($redirectUri, $this->errorParams(
                     new OAuthException('invalid_request', 'The write tool '.$name.' needs the write scope.'),
+                    $state,
+                ));
+            }
+
+            if ($available[$name]['readOnly'] && ! in_array('read', $scopes, true)) {
+                return $this->redirectWith($redirectUri, $this->errorParams(
+                    new OAuthException('invalid_request', 'The read-only tool '.$name.' needs the read scope.'),
                     $state,
                 ));
             }

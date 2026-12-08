@@ -153,6 +153,12 @@ final class ResourceToolRegistry
         $prefixes = [];
 
         foreach ($whitelist as $resourceClass => $resourceConfig) {
+            // 先应用 exclude，再构建前缀分组：被排除的资源绝不能参与歧义判定，
+            // 否则一个已排除资源仍可能让保留资源被判“前缀歧义”而一并拒绝注册。
+            if (in_array($resourceClass, $exclude, true)) {
+                continue;
+            }
+
             if (! $this->isValidResourceClass($resourceClass)) {
                 continue;
             }
@@ -203,38 +209,57 @@ final class ResourceToolRegistry
                 continue;
             }
 
-            $options = ResourceToolOptions::fromArray((array) $resourceConfig);
+            try {
+                $options = ResourceToolOptions::fromArray((array) $resourceConfig);
+            } catch (Throwable $exception) {
+                Log::warning('CMF 资源工具：资源配置解析失败，已跳过整个资源。', [
+                    'resource' => $resourceClass,
+                    'exception_type' => $exception::class,
+                ]);
+
+                continue;
+            }
+
             self::$optionsCache[$resourceClass] = $options;
 
             foreach ($options->tools as $kind) {
-                if (in_array($kind, ['get', 'update'], true)
-                    && (string) $resourceClass::getEloquentQuery()->getModel()->getKeyType() !== 'int') {
-                    Log::warning('CMF 资源工具：非整数主键不支持 get/update。', ['resource' => $resourceClass, 'kind' => $kind]);
-                    continue;
-                }
-
-                if (! $this->supportsResourceKind($kind)) {
-                    Log::warning('CMF 资源工具：写工具未启用，已跳过生成。', [
-                        'resource' => $resourceClass,
-                        'kind' => $kind,
-                    ]);
-
-                    continue;
-                }
-
-                $toolName = $assignedPrefixes[$resourceClass].'_'.$kind;
-
-                // 第八轮·跨配置持久绑定：工具名一旦绑定到某个资源类，跨任意白名单配置都只属于它。
-                // 若该名称已被绑定到“另一个”资源类，则拒绝分配给当前资源（记录日志），名称保持失效，
-                // 直到原资源重新出现；因此旧 tool:{name} 令牌不会被切换到另一资源而越权。
-                if (! $this->claimToolName($toolName, $resourceClass)) {
-                    continue;
-                }
-
+                // 逐资源/逐工具种类隔离：一个资源的查询或模型异常只跳过它自己无法安全判定的
+                // 工具（如 get/update 主键判定失败），绝不连累其它健康资源或该资源的只读工具。
                 try {
+                    if (in_array($kind, ['get', 'update'], true) && ! $this->keyTypeIsInteger($resourceClass)) {
+                        Log::warning('CMF 资源工具：无法判定整数主键，已跳过该资源的 get/update。', ['resource' => $resourceClass, 'kind' => $kind]);
+
+                        continue;
+                    }
+
+                    // 只允许默认连接的资源开放 update；非默认连接资源不生成 update（调用期另行 fail closed）。
+                    if ($kind === 'update' && ! self::resourceOnDefaultConnection($resourceClass)) {
+                        Log::warning('CMF 资源工具：资源不在默认数据库连接，不生成 update。', ['resource' => $resourceClass]);
+
+                        continue;
+                    }
+
+                    if (! $this->supportsResourceKind($kind)) {
+                        Log::warning('CMF 资源工具：写工具未启用，已跳过生成。', [
+                            'resource' => $resourceClass,
+                            'kind' => $kind,
+                        ]);
+
+                        continue;
+                    }
+
+                    $toolName = $assignedPrefixes[$resourceClass].'_'.$kind;
+
+                    // 第八轮·跨配置持久绑定：工具名一旦绑定到某个资源类，跨任意白名单配置都只属于它。
+                    // 若该名称已被绑定到“另一个”资源类，则拒绝分配给当前资源（记录日志），名称保持失效，
+                    // 直到原资源重新出现；因此旧 tool:{name} 令牌不会被切换到另一资源而越权。
+                    if (! $this->claimToolName($toolName, $resourceClass)) {
+                        continue;
+                    }
+
                     $classes[] = $this->generate($resourceClass, $kind, $toolName);
                 } catch (Throwable $exception) {
-                    Log::warning('CMF 资源工具生成失败，已跳过。', [
+                    Log::warning('CMF 资源工具：单个工具生成失败，已跳过。', [
                         'resource' => $resourceClass,
                         'kind' => $kind,
                         'exception_type' => $exception::class,
@@ -253,6 +278,26 @@ final class ResourceToolRegistry
         }
 
         return in_array($kind, ['list', 'get'], true);
+    }
+
+    /** 主键类型判定；查询/模型异常一律返回 false，由调用方只跳过该资源的 get/update。 */
+    private function keyTypeIsInteger(string $resourceClass): bool
+    {
+        try {
+            return (string) $resourceClass::getEloquentQuery()->getModel()->getKeyType() === 'int';
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** 资源是否在默认数据库连接上（只有默认连接才开放 update 与版本表）。 */
+    private static function resourceOnDefaultConnection(string $resourceClass): bool
+    {
+        try {
+            return $resourceClass::getEloquentQuery()->getConnection()->getName() === \Illuminate\Support\Facades\DB::getDefaultConnection();
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     private function isValidResourceClass(mixed $resourceClass): bool

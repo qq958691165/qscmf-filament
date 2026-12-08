@@ -119,6 +119,7 @@ final class AgentPluginCoarseAbilityFallbackTest extends TestCase
         $updateResp = $this->callMcpTool($token, $slug.'_update', [
             'id' => $id,
             'title' => '已更新',
+            'expected_snapshot' => $created['snapshot'],
             'expected_version' => $created['version'],
         ]);
         $updateResp->assertOk();

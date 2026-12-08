@@ -101,6 +101,10 @@ abstract class ResourceListTool extends ResourceAgentTool
                     $row['version'] = (int) ($record->getAttribute('__agent_version') ?? 0);
                 }
 
+                if ($this->snapshotIncluded()) {
+                    $row['snapshot'] = $this->recordSnapshot($record);
+                }
+
                 return $row;
             })->all();
 
@@ -136,6 +140,11 @@ abstract class ResourceListTool extends ResourceAgentTool
             $field = (string) $field;
 
             if (! in_array($field, $allowed, true)) {
+                throw new ToolRejection("不允许的过滤字段：{$field}");
+            }
+
+            // 执行层兜底：即使 allowed_filters 配置里误留了 bypass 字段，也绝不允许作为 where 条件。
+            if ($this->options()->columnsBypassHits($field)) {
                 throw new ToolRejection("不允许的过滤字段：{$field}");
             }
 
