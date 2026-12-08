@@ -628,10 +628,147 @@ abstract class ResourceAgentTool extends CmfAgentTool
         return $connection === DB::getDefaultConnection();
     }
 
-    /** 当前记录的并发快照（规范化哈希）；无法安全计算时返回 null（调用方必须保守拒绝）。 */
+    /** 当前记录的并发快照（规范化哈希）；调用方必须传入完整真实记录。 */
     protected function recordSnapshot(Model $record): ?string
     {
         return \Quansitech\Cmf\Agent\ResourceTools\Support\RecordSnapshot::for($record);
+    }
+
+    /**
+     * 按已通过资源查询/权限校验的记录，在同一连接上重载“完整真实记录”用于并发快照。
+     *
+     * 资源查询可能带脱敏投影、计算列或显式 select：输出必须保留投影，但快照必须覆盖当前
+     * 记录的全部原始字段。这里用无全局作用域、无投影的模型查询按主键重载；调用方已确认
+     * 该主键在资源查询/权限范围内，因此这里只取同一记录，不扩大可见范围。
+     * 缺主键、读不到或任何异常都返回 null，由调用方 fail-closed。
+     */
+    protected function fullRecordForSnapshot(Model $projected, mixed $key = null, bool $lock = false): ?Model
+    {
+        try {
+            $key = $key ?? $projected->getKey();
+
+            if (! is_int($key) && ! is_string($key)) {
+                return null;
+            }
+
+            // 用 newModelQuery() 而非 newQueryWithoutScopes()：后者会附带模型默认
+            // $with/$withCount，默认关联计数（{rel}_count）会混入 attributes 污染快照哈希，
+            // 使“纯主表快照”不再与输出记录 / 写入锁内快照对齐。newModelQuery() 无全局作用域、
+            // 无 $with、无 $withCount，得到纯主表完整记录（再加 setEagerLoads([]) 显式清空预加载）。
+            $query = $projected->newModelQuery()->setEagerLoads([]);
+
+            if ($lock) {
+                $query->lockForUpdate();
+            }
+
+            $full = $query->whereKey($key)->first();
+
+            return $full instanceof Model ? $full : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /** 完整记录快照的便捷入口；无法可靠取得完整记录时返回 null（调用方必须保守拒绝）。 */
+    protected function fullRecordSnapshot(Model $projected, mixed $key = null, bool $lock = false): ?string
+    {
+        $full = $this->fullRecordForSnapshot($projected, $key, $lock);
+
+        return $full instanceof Model ? $this->recordSnapshot($full) : null;
+    }
+
+    /** 按主键从纯主表读取完整记录并生成快照；键非法/读不到/异常返回 null（fail-closed）。 */
+    protected function fullSnapshotByKey(string $modelClass, mixed $key): ?string
+    {
+        if (! is_int($key) && ! is_string($key)) {
+            return null;
+        }
+
+        return $this->fullRecordSnapshot(new $modelClass, $key);
+    }
+
+    /**
+     * 批量读取多条完整记录快照，返回 [stringKey => ?string]。缺失/读不到/异常键值为 null（fail-closed）。
+     * 用单条 SQL 取回当页完整记录，避免逐行 N+1 重载。$lock 为 true 时在调用方事务内加行锁，
+     * 与输出投影读取共享同一受保护状态。
+     *
+     * @param  array<int|string>  $keys
+     * @return array<string, ?string>
+     */
+    protected function fullSnapshotsByKeys(string $modelClass, array $keys, bool $lock = false): array
+    {
+        $wanted = [];
+
+        foreach ($keys as $key) {
+            if (is_int($key) || is_string($key)) {
+                $wanted[(string) $key] = $key;
+            }
+        }
+
+        $out = array_fill_keys(array_keys($wanted), null);
+
+        if ($out === []) {
+            return $out;
+        }
+
+        try {
+            $probe = new $modelClass;
+            $query = $probe->newModelQuery()->setEagerLoads([])->whereKey(array_values($wanted));
+
+            if ($lock) {
+                $query->lockForUpdate();
+            }
+
+            $rows = $query->get();
+
+            foreach ($rows as $row) {
+                $key = (string) $row->getKey();
+
+                if (array_key_exists($key, $out)) {
+                    $out[$key] = $this->recordSnapshot($row);
+                }
+            }
+        } catch (Throwable) {
+            // 保持全 null：任何异常都按“无法取得快照”处理，由调用方保守拒绝。
+        }
+
+        return $out;
+    }
+
+    /**
+     * 比较两份“主键 => 快照”映射在键集合与取值上是否一致。
+     * 两侧同为 null 视为“无变化证据”（该行本就无法取得快照，不会输出 snapshot）。
+     *
+     * @param  array<string, ?string>  $before
+     * @param  array<string, ?string>  $after
+     */
+    protected function snapshotMapsDiffer(array $before, array $after): bool
+    {
+        if (count($before) !== count($after)) {
+            return true;
+        }
+
+        foreach ($before as $key => $snapshot) {
+            if (! array_key_exists($key, $after)) {
+                return true;
+            }
+
+            $other = $after[$key];
+
+            if ($snapshot === null || $other === null) {
+                if ($snapshot === null && $other === null) {
+                    continue;
+                }
+
+                return true;
+            }
+
+            if (! hash_equals($snapshot, $other)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     protected function options(): ResourceToolOptions

@@ -982,4 +982,42 @@ final class ResourceToolsHardeningTest extends TestCase
         $this->assertSame([], (new ResourceToolRegistry)->toolClasses(), '显式 tools=[] 不得回退为默认 list,get');
     }
 
+
+    public function test_excluded_collision_resource_does_not_block_surviving_resource_tools(): void
+    {
+        $cache = sys_get_temp_dir().'/cmf-agent-tools-exclude-collision-'.str_replace('.', '', uniqid('', true));
+        ResourceToolRegistry::forgetNameBindings($cache);
+        $apply = function (array $exclude) use ($cache): void {
+            config(['cmf-agent.resource_tools' => [
+                'enabled' => true,
+                'cache_path' => $cache,
+                'binding_path' => $cache.'/tool-name-bindings.json',
+                'resources' => [
+                    CollisionPrefixTestResourceA::class => ['tools' => ['list', 'get']],
+                    CollisionPrefixTestResourceB::class => ['tools' => ['list', 'get']],
+                ],
+                'exclude' => $exclude,
+            ]]);
+            ResourceToolRegistry::flush();
+            ResourceToolRegistry::$prefixResolver = static fn (string $c): string => 'dup-prefix';
+        };
+
+        try {
+            // A 被排除后不再参与前缀歧义判定，B 必须仍能生成自己的工具。
+            $apply([CollisionPrefixTestResourceA::class]);
+            $map = $this->toolNamesByResource(new ResourceToolRegistry);
+
+            $this->assertArrayNotHasKey(CollisionPrefixTestResourceA::class, $map);
+            $this->assertArrayHasKey(CollisionPrefixTestResourceB::class, $map);
+            $this->assertEqualsCanonicalizing(
+                ['dup-prefix_list', 'dup-prefix_get'],
+                $map[CollisionPrefixTestResourceB::class],
+            );
+        } finally {
+            ResourceToolRegistry::$prefixResolver = null;
+            ResourceToolRegistry::forgetNameBindings($cache);
+            $this->removeDirectory($cache);
+        }
+    }
+
 }

@@ -16,6 +16,7 @@ use Laravel\Mcp\Request as McpRequest;
 use Laravel\Sanctum\SanctumServiceProvider;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\CmfAgentTool;
+use Quansitech\Cmf\Agent\ResourceTools\ResourceAgentTool;
 use Quansitech\Cmf\Agent\ResourceTools\ResourceToolOptions;
 use Quansitech\Cmf\Agent\ResourceTools\ResourceUpdateTool;
 use Quansitech\Cmf\Agent\ResourceTools\ResourceToolRegistry;
@@ -1924,8 +1925,11 @@ final class ResourceWriteToolsTest extends TestCase
         $this->assertSame(['id', 'title'], array_keys($listPayload['columns']));
 
         // 版本必须并入同一条记录 SQL（含作用域过滤），且作用域过滤条件只出现一次（不重复应用）。
-        $recordSql = array_values(array_filter($statements, static fn (string $sql): bool => str_contains($sql, 'from "writable_items"')));
-        $this->assertNotEmpty($recordSql, '未捕获到写工具查询');
+        // 只检查带脱敏投影的作用域查询；完整快照重载按已授权主键取原始记录，
+        // 故意不重复应用作用域过滤，因此不纳入“status 只出现一次”的断言。
+        $recordSql = array_values(array_filter($statements, static fn (string $sql): bool =>
+            str_contains($sql, 'from "writable_items"') && str_contains(strtolower($sql), 'public-title')));
+        $this->assertNotEmpty($recordSql, '未捕获到作用域投影查询');
         foreach ($recordSql as $sql) {
             $this->assertSame(1, substr_count(strtolower($sql), 'status'), '作用域过滤条件不得被重复应用：'.$sql);
         }
@@ -2530,6 +2534,469 @@ final class ResourceWriteToolsTest extends TestCase
         $this->assertSame('C', $second['record']['title']);
         $this->assertSame($first['version'] + 1, $second['version']);
         $this->assertSame('C', WritableItem::query()->find($id)->title);
+    }
+
+
+    // ---------------------------------------------------------------------
+    // W14 返修：投影/脱敏下快照仍取完整真实记录 + 关键契约回归（真实 /mcp）
+    // ---------------------------------------------------------------------
+
+    public function test_get_and_list_snapshots_with_explicit_and_computed_projections_cover_full_record(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $user = $this->actor();
+        $token = $user->createToken('rw', ['read', 'write', 'tool:'.$slug.'_list', 'tool:'.$slug.'_get', 'tool:'.$slug.'_update'])->plainTextToken;
+
+        try {
+            foreach (['mask', 'raw'] as $mode) {
+                WritableTestResource::$projectionOverride = $mode;
+                ResourceToolRegistry::flush();
+
+                $record = $this->makeRecord(['title' => '公开标题', 'body' => '隐私正文-'.$mode, 'status' => 'draft']);
+                $id = (int) $record->getKey();
+                $fullSnapshot = RecordSnapshot::for(WritableItem::query()->findOrFail($id));
+
+                $got = $this->decodedMcp($token, $slug.'_get', ['id' => $id]);
+                $list = $this->decodedMcp($token, $slug.'_list', []);
+                $row = collect($list['records'])->firstWhere('id', $id);
+
+                $this->assertNotNull($row, $mode.' list 必须返回目标记录');
+                $this->assertSame($fullSnapshot, $got['snapshot'], $mode.' get 快照必须覆盖完整记录');
+                $this->assertSame($fullSnapshot, $row['snapshot'], $mode.' list 快照必须覆盖完整记录');
+                $this->assertArrayNotHasKey('body', $got['record'], $mode.' 输出必须保持投影脱敏');
+                $this->assertArrayNotHasKey('body', $row, $mode.' 输出必须保持投影脱敏');
+
+                // 用读取时快照直接 update：必须能对齐 update 锁内的完整记录快照。
+                $updated = $this->decodedMcp($token, $slug.'_update', [
+                    'id' => $id,
+                    'title' => '写后标题-'.$mode,
+                    'expected_snapshot' => $got['snapshot'],
+                ]);
+                $this->assertSame('public-title', $updated['record']['title'], $mode.' 写后输出仍须保持投影');
+                $this->assertSame('写后标题-'.$mode, WritableItem::query()->find($id)->title);
+                $this->assertSame('隐私正文-'.$mode, WritableItem::query()->find($id)->body);
+            }
+        } finally {
+            WritableTestResource::$projectionOverride = null;
+            ResourceToolRegistry::flush();
+        }
+    }
+
+    public function test_masked_projection_old_snapshot_conflicts_with_hidden_body_change(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        WritableTestResource::$projectionOverride = 'mask';
+        ResourceToolRegistry::flush();
+
+        try {
+            $user = $this->actor();
+            $token = $user->createToken('rw', ['read', 'write', 'tool:'.$slug.'_get', 'tool:'.$slug.'_update'])->plainTextToken;
+
+            $record = $this->makeRecord(['title' => '公开标题', 'body' => '原始正文', 'status' => 'draft']);
+            $id = (int) $record->getKey();
+            $got = $this->decodedMcp($token, $slug.'_get', ['id' => $id]);
+
+            $this->assertArrayNotHasKey('body', $got['record'], '脱敏投影不得泄露 body');
+            $staleSnapshot = $got['snapshot'];
+
+            // 普通模型修改被投影隐藏的 body：不推进 Agent 版本，但完整快照必须变化。
+            WritableItem::query()->whereKey($id)->update(['body' => 'ordinary-hidden-write']);
+
+            $response = $this->callMcpTool($token, $slug.'_update', [
+                'id' => $id,
+                'title' => 'agent-write',
+                'expected_snapshot' => $staleSnapshot,
+            ])->assertOk();
+
+            $this->assertTrue($response->json('result.isError'), '投影隐藏字段被普通写入改变后，旧快照必须冲突');
+            $this->assertStringContainsString('记录已被他人修改', (string) $response->json('result.content.0.text'));
+            $fresh = WritableItem::query()->find($id);
+            $this->assertSame('ordinary-hidden-write', $fresh->body, '旧快照绝不能覆盖普通写入的新值');
+            $this->assertSame('公开标题', $fresh->title, '冲突时 Agent 写入不得落库');
+        } finally {
+            WritableTestResource::$projectionOverride = null;
+            ResourceToolRegistry::flush();
+        }
+    }
+
+    public function test_real_mcp_rejects_filter_on_bypass_field(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $resourceKey = 'cmf-agent.resource_tools.resources.'.WritableTestResource::class;
+        config([
+            'cmf-agent.resource_tools.columns_bypass' => ['status'],
+            $resourceKey.'.allowed_filters' => ['status'],
+        ]);
+        ResourceToolRegistry::flush();
+
+        try {
+            $this->makeRecord(['status' => 'draft']);
+            $user = $this->actor();
+            $token = $user->createToken('read', ['read', 'tool:'.$slug.'_list'])->plainTextToken;
+
+            $response = $this->callMcpTool($token, $slug.'_list', ['filters' => ['status' => 'draft']])->assertOk();
+
+            $this->assertTrue($response->json('result.isError'), '真实 /mcp 必须拒绝 bypass 字段过滤');
+            $this->assertStringContainsString('status', (string) $response->json('result.content.0.text'));
+        } finally {
+            config([
+                'cmf-agent.resource_tools.columns_bypass' => [],
+                $resourceKey.'.allowed_filters' => [],
+            ]);
+            ResourceToolRegistry::flush();
+        }
+    }
+
+    public function test_update_describe_omits_id_when_primary_key_is_bypassed(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        config(['cmf-agent.resource_tools.columns_bypass' => ['id']]);
+        ResourceToolRegistry::flush();
+
+        try {
+            $text = (string) $this->toolByName($slug.'_update')->describe(['id' => 987654, 'title' => '摘要']);
+
+            $this->assertStringContainsString('摘要', $text);
+            $this->assertStringNotContainsString('987654', $text, '主键 bypass 时 describe 不得回显主键值');
+        } finally {
+            config(['cmf-agent.resource_tools.columns_bypass' => []]);
+            ResourceToolRegistry::flush();
+        }
+    }
+
+
+
+    // ---------------------------------------------------------------------
+    // R1 资源读取竞态 / ABA：输出记录体 + 完整快照必须绑定同一受保护读取状态
+    //
+    // 以下为「可控交错」：用 DB::beforeExecuting 在“输出记录体查询（含 __agent_version）”执行前
+    // 注入一次同连接普通 Eloquent 写入（不推进 Agent 版本），再用 DB::listen 在该 SQL 执行后把值
+    // 写回，构造 A→B→A 的 ABA 交错。这是确定性交错，不是真实双连接并发/锁竞争证明（真实
+    // MySQL/PG 并发、读写分离、软删除、复合主键等见残留风险清单）。
+    // ---------------------------------------------------------------------
+
+    /**
+     * 在“输出记录体查询（含 __agent_version）”执行前写入 $newTitle，执行后按需写回 $revertTitle。
+     * 通过连接级事件实现确定性交错；结束后 disarm 回调，避免影响后续查询/测试。
+     */
+    private function withBodyReadInterleave(int $id, string $newTitle, ?string $revertTitle, callable $run): mixed
+    {
+        $connection = DB::connection();
+        $state = (object) ['armed' => true, 'wroteNew' => false, 'reverted' => false];
+        $isBody = static function (string $sql): bool {
+            $sql = strtolower($sql);
+
+            return str_contains($sql, 'writable_items') && str_contains($sql, '__agent_version');
+        };
+
+        $connection->beforeExecuting(function ($query, $bindings, $conn) use ($state, $isBody, $id, $newTitle): void {
+            if (! $state->armed || $state->wroteNew) {
+                return;
+            }
+
+            if (! $isBody((string) $query)) {
+                return;
+            }
+
+            $state->wroteNew = true;
+
+            // 同连接普通写入：不触碰版本表，不推进 Agent 版本。
+            DB::table('writable_items')->where('id', $id)->update(['title' => $newTitle]);
+        });
+
+        $connection->listen(function ($query) use ($state, $isBody, $id, $revertTitle): void {
+            if (! $state->armed || ! $state->wroteNew || $state->reverted) {
+                return;
+            }
+
+            if (! $isBody((string) $query->sql)) {
+                return;
+            }
+
+            $state->reverted = true;
+
+            if ($revertTitle !== null) {
+                DB::table('writable_items')->where('id', $id)->update(['title' => $revertTitle]);
+            }
+        });
+
+        try {
+            return $run();
+        } finally {
+            $state->armed = false;
+        }
+    }
+
+    /** Real MySQL only. Runner supplies a disposable agent_rr_test_* schema, never a project database. */
+    public function test_mysql_rr_get_explicit_projection_inside_outer_transaction(): void
+    {
+        $this->assertMysqlRrProjection('get');
+    }
+
+    public function test_mysql_rr_list_explicit_projection_inside_outer_transaction(): void
+    {
+        $this->assertMysqlRrProjection('list');
+    }
+
+    private function assertMysqlRrProjection(string $kind): void
+    {
+        if (! getenv('AGENT_RR_DATABASE')) {
+            $this->markTestSkipped('Opt-in real MySQL RR test: run tests/mysql-rr-runner.php.');
+        }
+
+        $database = (string) getenv('AGENT_RR_DATABASE');
+        $this->assertMatchesRegularExpression('/^agent_rr_test_[a-f0-9]+$/', $database);
+        $user = $this->actor();
+        $this->actingAs($user);
+        $previousDefault = DB::getDefaultConnection();
+        $mysql = [
+            'driver' => 'mysql', 'host' => getenv('AGENT_RR_HOST'), 'port' => 3306,
+            'database' => $database, 'username' => getenv('AGENT_RR_USER'),
+            'password' => getenv('AGENT_RR_PASSWORD'), 'charset' => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci', 'prefix' => '', 'strict' => true,
+        ];
+        config(['database.connections.rr_reader' => $mysql, 'database.connections.rr_writer' => $mysql]);
+        DB::setDefaultConnection('rr_reader');
+        $reader = DB::connection('rr_reader');
+        $writer = DB::connection('rr_writer');
+
+        try {
+            foreach ([$reader, $writer] as $connection) {
+                $connection->statement('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+                $info = $connection->selectOne('SELECT VERSION() AS version, @@session.transaction_isolation AS isolation_level, CONNECTION_ID() AS connection_id');
+                fwrite(STDOUT, json_encode($info, JSON_UNESCAPED_SLASHES).PHP_EOL);
+                $this->assertSame('REPEATABLE-READ', $info->isolation_level);
+            }
+            $this->assertNotSame($reader->selectOne('SELECT CONNECTION_ID() AS id')->id, $writer->selectOne('SELECT CONNECTION_ID() AS id')->id);
+            (require __DIR__.'/../Fixtures/migrations/2025_01_05_000000_create_writable_items_table.php')->up();
+            (require __DIR__.'/../../database/migrations/2026_12_12_000001_create_cmf_agent_write_versions_table.php')->up();
+            WritableTestResource::$projectionOverride = 'identity';
+            $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+
+            foreach ([$kind] as $kind) {
+                $record = $this->makeRecord(['title' => 'A', 'status' => 'draft']);
+                $id = $record->getKey();
+                $reader->beginTransaction();
+                try {
+                    // Establish the old RR read view in an outer transaction (also covers nested get).
+                    $reader->table('writable_items')->count();
+                    $this->assertSame('A', $reader->table('writable_items')->where('id', $id)->value('title'));
+                    // Independent physical connection, autocommit: ordinary writer does not advance Agent version.
+                    $writer->table('writable_items')->where('id', $id)->update(['title' => 'B']);
+                    $this->assertSame('A', $reader->table('writable_items')->where('id', $id)->value('title'), 'Old read view must really remain A');
+                    $current = (new WritableItem)->setConnection('rr_writer')->newQuery()->findOrFail($id);
+                    $snapshotB = RecordSnapshot::for($current);
+                    $payload = $this->invokeExecute($this->toolByName($slug.'_'.$kind), new McpRequest($kind === 'get' ? ['id' => $id] : []));
+                    $body = $kind === 'get' ? $payload['record'] : collect($payload['records'])->firstWhere('id', $id);
+                    $snapshot = $kind === 'get' ? ($payload['snapshot'] ?? null) : ($body['snapshot'] ?? null);
+                    fwrite(STDOUT, json_encode(['kind' => $kind, 'body_title' => $body['title'], 'snapshot_is_B' => $snapshot === $snapshotB, 'outer_transaction_level' => $reader->transactionLevel()]).PHP_EOL);
+                    $this->assertSame('B', $body['title'], $kind.': must not return old body(A) with current snapshot(B)');
+                    $this->assertSame($snapshotB, $snapshot);
+                    $this->assertSame(1, $reader->transactionLevel());
+                } finally {
+                    $reader->rollBack();
+                }
+                $writer->table('writable_items')->where('id', $id)->delete();
+            }
+        } finally {
+            WritableTestResource::$projectionOverride = null;
+            DB::setDefaultConnection($previousDefault);
+            $reader->getSchemaBuilder()->dropIfExists('writable_items');
+            $reader->getSchemaBuilder()->dropIfExists('cmf_agent_write_versions');
+            DB::purge('rr_reader');
+            DB::purge('rr_writer');
+        }
+    }
+
+    public function test_get_aba_interleave_never_returns_stale_body_with_new_snapshot(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $getName = $slug.'_get';
+        $updateName = $slug.'_update';
+
+        $user = $this->actor();
+        $token = $user->createToken('aba-get', ['read', 'write', 'tool:'.$getName, 'tool:'.$updateName])->plainTextToken;
+
+        $record = $this->makeRecord(['title' => 'A-old', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        // 交错：body 读取前写 B-plain，body 读取后写回 A-old（ABA）。
+        $got = $this->withBodyReadInterleave($id, 'B-plain', 'A-old', fn (): array => $this->decodedMcp($token, $getName, ['id' => $id]));
+
+        // 交错结束时库中已还原为 A-old。
+        $this->assertSame('A-old', WritableItem::query()->findOrFail($id)->title, 'ABA 交错结束应把值写回 A-old');
+        // 前置：输出记录体确实读到交错的 B-plain（证明交错生效）。
+        $this->assertSame('B-plain', $got['record']['title'], '前置：输出记录体必须读到交错的 B-plain');
+
+        // 核心断言：记录体为 B 时，返回的快照绝不能是被还原后的 A 状态（即不得 body(B)+snapshot(A)）。
+        $currentSnapshotA = RecordSnapshot::for(WritableItem::query()->findOrFail($id));
+        $this->assertNotNull($got['snapshot']);
+        $this->assertNotSame($currentSnapshotA, $got['snapshot'], 'ABA：输出记录体为 B 时快照绝不能是被还原的 A 状态');
+
+        // 用该快照更新：快照对应 B，当前库为 A-old → 必须冲突拒绝，普通写入 A-old 必须保留。
+        $upd = $this->callMcpTool($token, $updateName, [
+            'id' => $id,
+            'title' => 'C-agent',
+            'expected_snapshot' => $got['snapshot'],
+        ]);
+        $this->assertSame(200, $upd->status());
+        $this->assertTrue((bool) $upd->json('result.isError'), '携带 body(B) 快照的更新在当前 A 上必须冲突失败');
+        $this->assertSame('A-old', WritableItem::query()->findOrFail($id)->title, '不得用旧记录体快照覆盖普通写入的 A');
+    }
+
+    public function test_list_aba_interleave_never_returns_stale_row_body_with_new_snapshot(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+
+        $user = $this->actor();
+        $updateName = $slug.'_update';
+        $token = $user->createToken('aba-list', ['read', 'write', 'tool:'.$listName, 'tool:'.$updateName])->plainTextToken;
+
+        $a = $this->makeRecord(['title' => 'A-old', 'status' => 'draft']);
+        $b = $this->makeRecord(['title' => 'B-old', 'status' => 'draft']);
+        $idA = (int) $a->getKey();
+        $idB = (int) $b->getKey();
+
+        $list = $this->withBodyReadInterleave($idA, 'A-new', 'A-old', fn (): array => $this->decodedMcp($token, $listName, []));
+
+        $this->assertSame('A-old', WritableItem::query()->findOrFail($idA)->title, 'ABA 交错结束应把值写回 A-old');
+
+        $rowA = collect($list['records'])->firstWhere('id', $idA);
+        $this->assertNotNull($rowA, 'list 未返回目标记录');
+        $this->assertSame('A-new', $rowA['title'], '前置：list 该行记录体必须读到交错的 A-new');
+        $this->assertNotSame(
+            RecordSnapshot::for(WritableItem::query()->findOrFail($idA)),
+            $rowA['snapshot'],
+            'ABA list：行体为 A-new 时该行快照绝不能是被还原的 A-old 状态'
+        );
+
+        $update = $this->callMcpTool($token, $updateName, [
+            'id' => $idA, 'title' => 'C-agent', 'expected_snapshot' => $rowA['snapshot'],
+        ]);
+        $this->assertSame(200, $update->status());
+        $this->assertTrue((bool) $update->json('result.isError'), 'list ABA snapshot must conflict after restore to A-old');
+        $this->assertSame('A-old', WritableItem::query()->findOrFail($idA)->title);
+
+        $rowB = collect($list['records'])->firstWhere('id', $idB);
+        $this->assertNotNull($rowB);
+        $this->assertSame('B-old', $rowB['title']);
+        $this->assertSame(
+            RecordSnapshot::for(WritableItem::query()->findOrFail($idB)),
+            $rowB['snapshot'],
+            '未受影响行的快照必须与完整记录一致'
+        );
+    }
+
+    public function test_get_snapshot_reflects_plain_write_seen_by_body_so_update_succeeds(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $getName = $slug.'_get';
+        $updateName = $slug.'_update';
+
+        $user = $this->actor();
+        $token = $user->createToken('aba-pos', ['read', 'write', 'tool:'.$getName, 'tool:'.$updateName])->plainTextToken;
+
+        $record = $this->makeRecord(['title' => 'A-old', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        // 仅前置写 B-plain（不回写）：body、快照、当前库都应是 B-plain。
+        $got = $this->withBodyReadInterleave($id, 'B-plain', null, fn (): array => $this->decodedMcp($token, $getName, ['id' => $id]));
+
+        $this->assertSame('B-plain', $got['record']['title'], '输出记录体读到 B-plain');
+        $this->assertSame('B-plain', WritableItem::query()->findOrFail($id)->title, '普通写入 B-plain 已落库');
+        $this->assertSame(
+            RecordSnapshot::for(WritableItem::query()->findOrFail($id)),
+            $got['snapshot'],
+            '快照必须与输出记录体同源（均为 B-plain），不得误判为陈旧'
+        );
+
+        // 携带与当前一致的快照更新必须成功（快照与记录体同源，不产生误冲突）。
+        $updated = $this->decodedMcp($token, $updateName, [
+            'id' => $id,
+            'title' => 'C-agent',
+            'expected_snapshot' => $got['snapshot'],
+        ]);
+        $this->assertSame('C-agent', WritableItem::query()->findOrFail($id)->title, '携带与记录体同源快照的更新应成功落库');
+        $this->assertSame('C-agent', $updated['record']['title']);
+    }
+
+    public function test_list_projection_without_primary_key_omits_snapshot(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $listName = $slug.'_list';
+
+        $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $this->actingAs($this->actor(), 'web');
+
+        WritableTestResource::$projectionOverride = 'no_key';
+
+        try {
+            $listed = $this->invokeExecute($this->toolByName($listName), new McpRequest([]));
+        } finally {
+            WritableTestResource::$projectionOverride = null;
+        }
+
+        $row = collect($listed['records'])->first();
+        $this->assertNotNull($row);
+        $this->assertSame('public-title', $row['title']);
+        $this->assertArrayNotHasKey('id', $row, '未投影主键则不应输出 id');
+        $this->assertArrayNotHasKey('snapshot', $row, '投影未含主键时无法可靠重载，必须 fail-closed 不输出快照');
+    }
+
+    public function test_scope_projection_snapshot_matches_full_record_and_supports_update(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $getName = $slug.'_get';
+        $updateName = $slug.'_update';
+
+        $user = $this->actor();
+        $token = $user->createToken('race-scope', ['read', 'write', 'tool:'.$getName, 'tool:'.$updateName])->plainTextToken;
+
+        $record = $this->makeRecord(['title' => 'named update', 'status' => 'draft']);
+        $id = (int) $record->getKey();
+
+        WritableTestResource::$projectionOverride = 'scope';
+
+        try {
+            $got = $this->decodedMcp($token, $getName, ['id' => $id]);
+            $this->assertSame('public-title', $got['record']['title']);
+            $this->assertSame(
+                RecordSnapshot::for(WritableItem::query()->findOrFail($id)),
+                $got['snapshot'],
+                'scope 投影下 get 快照必须等于完整记录快照'
+            );
+
+            $updated = $this->decodedMcp($token, $updateName, [
+                'id' => $id,
+                'title' => 'agent-updated',
+                'expected_snapshot' => $got['snapshot'],
+            ]);
+            $this->assertSame('agent-updated', WritableItem::query()->findOrFail($id)->title, '携带 scope 快照的更新必须成功落库');
+            $this->assertSame('public-title', $updated['record']['title'], '写后输出仍须保持脱敏投影');
+        } finally {
+            WritableTestResource::$projectionOverride = null;
+        }
+    }
+
+    public function test_full_record_snapshot_query_ignores_default_with_count(): void
+    {
+        // 前置说明：newQueryWithoutScopes() 会带模型默认 $with/$withCount，
+        // 默认关联计数（{rel}_count）会混入 attributes 污染快照哈希。
+        $withCountModel = new class extends WritableItem
+        {
+            protected $table = 'writable_items';
+
+            protected $withCount = ['category'];
+        };
+
+        $legacySql = strtolower($withCountModel->newQueryWithoutScopes()->toSql());
+        $this->assertStringContainsString('count(', $legacySql, '前置说明：newQueryWithoutScopes 会带默认 withCount 聚合子查询');
+
+        // 快照重载改用 newModelQuery()（无全局作用域、无 $with、无 $withCount）→ 纯主表记录。
+        $pureSql = strtolower($withCountModel->newModelQuery()->setEagerLoads([])->toSql());
+        $this->assertStringNotContainsString('count(', $pureSql, '快照重载必须用 newModelQuery，不得携带默认 withCount');
+        $this->assertStringNotContainsString('category_count', $pureSql);
     }
 
 }

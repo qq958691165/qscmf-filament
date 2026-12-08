@@ -493,4 +493,65 @@ final class OAuthHardeningTest extends TestCase
         $this->refresh($client, $refresh)->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
     }
 
+
+    /**
+     * 临时注册宿主生命周期监听器，结束后按“原始监听器”恢复（getListeners 会返回
+     * 已被 Dispatcher 包装的闭包，直接重新 listen 会二次包装导致参数个数错误）。
+     *
+     * @param  callable(): mixed  $fn
+     * @return array{deleting:int, deleted:int}
+     */
+    private function withPatLifecycleCounters(callable $fn): array
+    {
+        $dispatcher = PersonalAccessToken::getEventDispatcher();
+        $deletingEvent = 'eloquent.deleting: '.PersonalAccessToken::class;
+        $deletedEvent = 'eloquent.deleted: '.PersonalAccessToken::class;
+        $raw = $dispatcher->getRawListeners();
+        $before = [
+            $deletingEvent => $raw[$deletingEvent] ?? [],
+            $deletedEvent => $raw[$deletedEvent] ?? [],
+        ];
+        $counts = ['deleting' => 0, 'deleted' => 0];
+
+        $dispatcher->listen($deletingEvent, static function (PersonalAccessToken $token) use (&$counts): void {
+            $counts['deleting']++;
+        });
+        $dispatcher->listen($deletedEvent, static function (PersonalAccessToken $token) use (&$counts): void {
+            $counts['deleted']++;
+        });
+
+        try {
+            $fn();
+
+            return $counts;
+        } finally {
+            foreach ([$deletingEvent, $deletedEvent] as $event) {
+                $dispatcher->forget($event);
+
+                foreach ($before[$event] as $original) {
+                    $dispatcher->listen($event, $original);
+                }
+            }
+        }
+    }
+
+    public function test_internal_rotation_and_chain_revocation_still_fire_host_pat_lifecycle_listeners(): void
+    {
+        [$client, $id, $refresh] = $this->oauthReadToken();
+        $test = $this;
+
+        // 轮换：内部删除旧 PAT 不得绕过宿主 deleting/deleted observer 或审计监听器。
+        $rotation = $this->withPatLifecycleCounters(static fn () => $test->refresh($client, $refresh));
+        $this->assertGreaterThan(0, $rotation['deleting'], '轮换不得绕过宿主 deleting 监听器');
+        $this->assertGreaterThan(0, $rotation['deleted'], '轮换不得绕过宿主 deleted 监听器');
+        $this->assertSame($rotation['deleting'], $rotation['deleted']);
+
+        // 重放旧 refresh：整链撤销同样保留宿主 deleting/deleted 事件。
+        $revocation = $this->withPatLifecycleCounters(static fn () => $test->refresh($client, $refresh));
+        $this->assertGreaterThan(0, $revocation['deleting'], '链撤销不得绕过宿主 deleting 监听器');
+        $this->assertGreaterThan(0, $revocation['deleted'], '链撤销不得绕过宿主 deleted 监听器');
+        $this->assertSame($revocation['deleting'], $revocation['deleted']);
+        $this->assertNull(PersonalAccessToken::query()->find($id));
+    }
+
 }

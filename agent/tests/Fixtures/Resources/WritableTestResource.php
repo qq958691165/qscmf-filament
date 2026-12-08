@@ -52,7 +52,10 @@ final class WritableTestResource extends Resource implements AgentResource
             $query = $model->newQuery();
         }
 
-        if (static::$projectionOverride === 'mask') {
+        if (static::$projectionOverride === 'identity') {
+            // MySQL RR 回归：显式投影真实 title，能够观察旧 read view。
+            $query->select('id', 'title')->where('status', 'draft');
+        } elseif (static::$projectionOverride === 'mask') {
             $query->select('id', \Illuminate\Support\Facades\DB::raw("'public-title' AS title"))
                 ->where('status', 'draft');
         } elseif (static::$projectionOverride === 'implicit') {

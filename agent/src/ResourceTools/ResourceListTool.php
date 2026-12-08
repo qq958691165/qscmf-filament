@@ -55,69 +55,174 @@ abstract class ResourceListTool extends ResourceAgentTool
         $perPage = $this->options()->resolvePerPage((int) ($request->get('per_page') ?: $this->options()->perPage));
         $page = max(1, (int) ($request->get('page') ?: 1));
 
-        $query = static::$resource::getEloquentQuery();
-        $query = $this->applyFilters($query, $request->get('filters'));
-
+        $filters = $request->get('filters');
         $titleAttribute = static::$resource::getRecordTitleAttribute() ?? (new $modelClass)->getKeyName();
-        $query->orderBy($titleAttribute);
+
+        // 需要多条读取时都重建查询：applyScopes()/withoutGlobalScopes() 作用于同一 builder 后，
+        // 作用域表会被清空，复用会丢失作用域，因此每次读取都用全新查询。
+        $newQuery = function () use ($filters, $titleAttribute): Builder {
+            $query = static::$resource::getEloquentQuery();
+            $query = $this->applyFilters($query, $filters);
+            $query->orderBy($titleAttribute);
+
+            return $query;
+        };
 
         $includeVersion = $this->versionIncluded();
+        $snapshotIncluded = $this->snapshotIncluded();
 
-        // 当页记录与其并发版本必须在“资源查询连接上的同一条 SQL”里读取：
-        // 版本以相关子查询并入记录查询，天然属于同一快照——既不做跨语句两次读，
-        // 也不落到资源查询连接之外（杜绝“旧记录 + 新版本”的跨连接错配导致并发覆盖）。
-        return $this->guardVersionedRead($includeVersion, function () use ($query, $modelClass, $page, $perPage, $includeVersion): array {
-            // 先把 Eloquent 全局作用域（其中可能定义字段投影 / 过滤条件）应用一次；
-            // 随后清空作用域表，确保后续 get()/count() 不再重复应用（过滤不会被叠加两次）。
-            $scoped = $query->applyScopes()->withoutGlobalScopes();
+        return $this->guardVersionedRead($includeVersion, function () use ($newQuery, $modelClass, $page, $perPage, $includeVersion, $snapshotIncluded): array {
+            // 未启用写工具 / 非默认连接：保持原有单次读取路径（行为与查询次数完全不变）。
+            if (! $snapshotIncluded) {
+                $scoped = $newQuery()->applyScopes()->withoutGlobalScopes();
 
-            // 总数在“已带作用域过滤”的同一查询上统计。
-            $total = (clone $scoped)->count();
+                // 总数在“已带作用域过滤”的同一查询上统计。
+                $total = (clone $scoped)->count();
 
-            // 作用域应用后再读取最终投影，保证版本子查询落在同一条已带作用域的 SQL 上，
-            // 不会像之前那样被作用域里的 select() 覆盖而丢失。
-            $hasExplicitProjection = $scoped->getQuery()->columns !== null;
-            $this->addVersionColumn($scoped, $modelClass, $includeVersion);
+                $hasExplicitProjection = $scoped->getQuery()->columns !== null;
+                $this->addVersionColumn($scoped, $modelClass, $includeVersion);
 
-            $records = $scoped->forPage($page, $perPage)->get();
+                $records = $scoped->forPage($page, $perPage)->get();
 
-            // 以“实际查询返回的字段名”（hydrate 后模型属性）推导投影，兼容 AS / 隐式别名 / 表达式等任意别名写法；
-            // 无记录时退回 SQL 文本解析（仅影响空页 columns 元数据）。
-            $projected = null;
-
-            if ($hasExplicitProjection) {
-                $first = $records->first();
-
-                $projected = $first !== null
-                    ? $this->projectedFieldNamesFromRecord($first)
-                    : $this->projectedFieldNames($scoped->getQuery()->columns, $scoped->getQuery()->getGrammar(), $scoped->getConnection()->getDriverName());
+                return $this->buildListPayload($records, $scoped, $hasExplicitProjection, $includeVersion, $page, $perPage, $total, null);
             }
 
-            $rows = $records->map(function ($record) use ($includeVersion, $projected): array {
-                $row = $this->serialize($record, $projected);
+            // 启用写工具：让“当页输出记录体”与“逐行输出快照”绑定同一次受保护的数据库读取状态，
+            // 而不是靠“读取前后各取一次完整快照再比对端点”（会被 A→B→A 的 ABA 交错绕过）。
+            // 依据资源是否显式投影分两种方案：
+            //  1) 无显式投影：输出页本身即“纯主表完整记录（table.* + 版本子查询）”，
+            //     逐行快照直接由该页读取到的模型生成 → 行体与快照同源。
+            //  2) 显式投影：输出页只含脱敏/计算列；用同连接事务 + 行锁：先在锁内批量读取当页完整真实
+            //     记录作快照来源，再在同一事务内读取输出投影页，二者来自同一受保护状态。
+            //  投影未含主键（无法可靠重载）→ 本页一律不输出快照（fail closed）。
+            $shapeQuery = $newQuery()->applyScopes()->withoutGlobalScopes();
 
-                // 版本字段按写功能开关输出；缺版本行统一回退 0（与 get 保持一致，绝不整页省略字段）。
-                if ($includeVersion && ! $this->options()->columnsBypassHits((string) $record->getKeyName())) {
-                    $row['version'] = (int) ($record->getAttribute('__agent_version') ?? 0);
+            if ($shapeQuery->getQuery()->columns === null) {
+                $scoped = $newQuery()->applyScopes()->withoutGlobalScopes();
+                $total = (clone $scoped)->count();
+                $this->addVersionColumn($scoped, $modelClass, $includeVersion);
+
+                $records = $scoped->forPage($page, $perPage)->get();
+
+                $snapshotsByKey = [];
+
+                foreach ($records as $record) {
+                    $key = $record->getKey();
+
+                    if (is_int($key) || is_string($key)) {
+                        $snapshotsByKey[(string) $key] = $this->recordSnapshot($record);
+                    }
                 }
 
-                if ($this->snapshotIncluded()) {
-                    $row['snapshot'] = $this->recordSnapshot($record);
+                return $this->buildListPayload($records, $scoped, false, $includeVersion, $page, $perPage, $total, $snapshotsByKey);
+            }
+
+            return DB::transaction(function () use ($newQuery, $modelClass, $page, $perPage, $includeVersion): array {
+                // 总数（含作用域过滤）。
+                $countQuery = $newQuery()->applyScopes()->withoutGlobalScopes();
+                $total = (clone $countQuery)->count();
+
+                // ① 当页主键（投影查询，不含版本列），用于锁定完整真实记录。
+                $keyRecords = $newQuery()->applyScopes()->withoutGlobalScopes()->forPage($page, $perPage)->get();
+
+                $keys = [];
+                $keysReady = true;
+
+                foreach ($keyRecords as $keyRecord) {
+                    $key = $keyRecord->getKey();
+
+                    if (! is_int($key) && ! is_string($key)) {
+                        $keysReady = false;
+                        break;
+                    }
+
+                    $keys[] = $key;
                 }
 
-                return $row;
-            })->all();
+                // ② 行锁内批量读取当页完整真实记录作为逐行快照来源（纯主表）；投影未含主键则整体不输出快照。
+                $snapshotsByKey = $keysReady ? $this->fullSnapshotsByKeys($modelClass, $keys, true) : null;
 
-            return [
-                'resource' => $this->slug(),
-                'label' => $this->pluralLabel(),
-                'columns' => $this->filteredColumns($projected),
-                'page' => $page,
-                'per_page' => $perPage,
-                'total' => $total,
-                'records' => $rows,
-            ];
+                // ③ 投影页也使用 current read，避免 RR 下 count()/外层事务建立的旧 read view。
+                $scoped = $newQuery()->applyScopes()->withoutGlobalScopes();
+                $hasExplicitProjection = $scoped->getQuery()->columns !== null;
+                $this->addVersionColumn($scoped, $modelClass, $includeVersion);
+
+                $records = $scoped->forPage($page, $perPage)->lockForUpdate()->get();
+
+                return $this->buildListPayload($records, $scoped, $hasExplicitProjection, $includeVersion, $page, $perPage, $total, $snapshotsByKey);
+            });
         });
+    }
+
+    /**
+     * 组装 list 输出；$snapshotsByKey 为 null 时不输出快照（未启用写工具或投影未含主键）。
+     *
+     * @param  \Illuminate\Database\Eloquent\Collection<int, \Illuminate\Database\Eloquent\Model>  $records
+     * @param  array<string, ?string>|null  $snapshotsByKey
+     * @return array<string, mixed>
+     */
+    private function buildListPayload($records, Builder $scoped, bool $hasExplicitProjection, bool $includeVersion, int $page, int $perPage, int $total, ?array $snapshotsByKey): array
+    {
+        // 以“实际查询返回的字段名”（hydrate 后模型属性）推导投影，兼容 AS / 隐式别名 / 表达式等任意别名写法；
+        // 无记录时退回 SQL 文本解析（仅影响空页 columns 元数据）。
+        $projected = null;
+
+        if ($hasExplicitProjection) {
+            $first = $records->first();
+
+            $projected = $first !== null
+                ? $this->projectedFieldNamesFromRecord($first)
+                : $this->projectedFieldNames($scoped->getQuery()->columns, $scoped->getQuery()->getGrammar(), $scoped->getConnection()->getDriverName());
+        }
+
+        $rows = $records->map(function ($record) use ($includeVersion, $projected, $snapshotsByKey): array {
+            $row = $this->serialize($record, $projected);
+
+            // 版本字段按写功能开关输出；缺版本行统一回退 0（与 get 保持一致，绝不整页省略字段）。
+            if ($includeVersion && ! $this->options()->columnsBypassHits((string) $record->getKeyName())) {
+                $row['version'] = (int) ($record->getAttribute('__agent_version') ?? 0);
+            }
+
+            if ($snapshotsByKey !== null) {
+                $key = $record->getKey();
+
+                if ((is_int($key) || is_string($key))
+                    && array_key_exists((string) $key, $snapshotsByKey)
+                    && $snapshotsByKey[(string) $key] !== null) {
+                    $row['snapshot'] = $snapshotsByKey[(string) $key];
+                }
+            }
+
+            return $row;
+        })->all();
+
+        return [
+            'resource' => $this->slug(),
+            'label' => $this->pluralLabel(),
+            'columns' => $this->filteredColumns($projected),
+            'page' => $page,
+            'per_page' => $perPage,
+            'total' => $total,
+            'records' => $rows,
+        ];
+    }
+
+    /**
+     * 比较两批主键集合是否一致（顺序无关）。
+     *
+     * @param  array<int|string>  $left
+     * @param  array<int|string>  $right
+     */
+    private function sameKeySet(array $left, array $right): bool
+    {
+        if (count($left) !== count($right)) {
+            return false;
+        }
+
+        sort($left);
+        sort($right);
+
+        return $left === $right;
     }
 
     /**

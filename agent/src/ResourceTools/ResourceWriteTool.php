@@ -240,10 +240,18 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         $connection = $query->getConnection()->getName();
 
         return DB::connection($connection)->transaction(function () use ($request, $actor, $id, $expected, $expectedVersion, $expectedSnapshot, $query): array {
-            $record = $query->lockForUpdate()->find($id);
+            // 先在资源查询的作用域/投影内锁定目标，确认记录仍在可见范围内；
+            // 再在同一事务/连接上按主键重载无投影的完整记录用于快照与写入。
+            $scopedRecord = $query->lockForUpdate()->find($id);
+
+            if (! $scopedRecord instanceof Model) {
+                throw new ToolRejection('记录不存在或无权访问。');
+            }
+
+            $record = $this->fullRecordForSnapshot($scopedRecord, $id, true);
 
             if (! $record instanceof Model) {
-                throw new ToolRejection('记录不存在或无权访问。');
+                throw new ToolRejection('无法读取完整记录快照，已保守拒绝更新。');
             }
 
             if (! $this->resourceIsOnPanel()) {
@@ -259,7 +267,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
                 throw new ToolRejection('无权修改该记录。');
             }
 
-            // 记录锁内比较调用方读取时的快照与当前状态：任何非 Agent 写入只要改变了业务字段，
+            // 记录锁内比较调用方读取时的快照与当前完整记录状态：任何非 Agent 写入只要改变了业务字段，
             // 旧快照必然冲突；快照无法计算时保守拒绝。
             $currentSnapshot = $this->recordSnapshot($record);
 
@@ -372,7 +380,9 @@ abstract class ResourceWriteTool extends ResourceAgentTool
         }
 
         if ($this->snapshotIncluded()) {
-            $snapshot = $this->recordSnapshot($fresh instanceof Model ? $fresh : $written);
+            // 写后回传的快照必须与 get/list/update 使用同一套“完整真实记录”输入，
+            // 不能受资源查询投影影响；$written 携带写入连接与其主键。
+            $snapshot = $this->fullRecordSnapshot($written);
 
             if ($snapshot !== null) {
                 $response['snapshot'] = $snapshot;
