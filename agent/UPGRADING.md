@@ -10,7 +10,7 @@
 - 同意页确认时快照当前账号角色在请求 scope 内允许的工具名，并签发对应 `tool:{name}` 能力；之后新增工具或角色放宽不会进入旧授权，角色收紧仍会在每次调用时再次拦截。确认时无可用工具也保持空快照，不退化成全部工具。客户端不能在提交阶段把 read 请求改成 read write，也不能新增 `offline_access` 等未展示的 scope。
 - 原手动 Sanctum PAT 不因页面移除自动全部失效，也不会自动转成 OAuth 授权链。仍满足当前 MCP 的认证、有效期、显式 read/write、工具范围和 Manage:AgentToken 权限检查者可能继续调用。管理员如需退役它们，应单独识别并撤销对应 PAT，不要清空整个 personal_access_tokens 表。
 - OAuth access token 仍由 Sanctum 承载。正常轮换时客户端必须保存新的 refresh token；旧值重放会触发对应授权链撤销，不能把失败请求无限重试。
-- Access token 默认有效期保持 60 分钟；refresh token 默认有效期由 30 天改为 1 天，且只在请求 `offline_access`、系统允许签发时展示承诺并实际签发。旧授权在轮换前保持原有效期；每次实际签发新 refresh token 才读取当时的 `refresh_token_ttl_days`，不会追溯改写旧到期时间。历史 `refresh_expires_at=null` 的 refresh 行按旧 30 天策略从 `created_at` 推算并回填，null 不代表无限期，也不绕过撤销或过期判断。
+- Access token 默认有效期保持 60 分钟；refresh token 默认有效期由 30 天改为 1 天，且只在请求 `offline_access`、系统允许签发且客户端注册 `refresh_token` grant 时展示承诺并实际签发。该决定随授权码快照，换 code 前配置变化不会补发未展示的 refresh token。旧授权在轮换前保持原有效期；已签发的历史 refresh token 仍可继续轮换并升级记录。每次实际签发新 refresh token 才读取当时的 `refresh_token_ttl_days`，不会追溯改写旧到期时间。历史 `refresh_expires_at=null` 的 refresh 行按旧 30 天策略从 `created_at` 推算并回填，null 不代表无限期，也不绕过撤销或过期判断。
 - 登录后的 `/admin/agent-guide` 新增当前账号的已授权客户端列表和整链撤销；公开 `/agent-connect` 仍不包含账号或授权数据。`oauth.enabled=false` 不影响已有授权的查看/撤销，OAuth 表缺失时说明页主体安全降级。
 - `agent_access`（env 名仍为 `CMF_AGENT_ACCESS_PAGE`）沿用旧键，但只阻止新授权同意并令说明页显示维护态；它不关闭 token/refresh/revoke 端点，也不撤销现有 PAT。`oauth.enabled=false` 关闭 OAuth 路由（含缓存路由的请求检查），不是 PAT 撤销机制。停止 MCP 调用应关闭 `enable_packstub_mcp` 或撤销具体令牌。
 - 旧 CMF `/mcp/admin` 不由本模块提供。旧表删除、用户类型合并等历史迁移是否已经执行，必须由宿主检查；本次新增迁移不会自动把旧系统令牌转换为 OAuth。客户端应按当前说明改用实际 MCP 地址并重新授权。

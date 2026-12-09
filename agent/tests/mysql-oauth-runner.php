@@ -53,7 +53,16 @@ foreach ($requestedCase === null ? $cases : [$requestedCase] as $case) {
         //  - 也不能用管道读完 stdout 再读 stderr：任一管道写满 64K 就会互相等待而挂起。
         $outFile = (string) tempnam(sys_get_temp_dir(), 'agent-oauth-out-');
         $errFile = (string) tempnam(sys_get_temp_dir(), 'agent-oauth-err-');
-        $process = proc_open([PHP_BINARY, 'vendor/bin/phpunit', '-c', 'phpunit.xml', 'tests/Feature/OAuthMysqlConcurrencyTest.php', '--filter', $case.'$', '--colors=never'], [0 => ['file', '/dev/null', 'r'], 1 => ['file', $outFile, 'w'], 2 => ['file', $errFile, 'w']], $pipes, dirname(__DIR__), $env);
+        $process = proc_open([
+            PHP_BINARY,
+            '-d', 'opcache.enable_cli=0',
+            '-d', 'opcache.jit=0',
+            'vendor/bin/phpunit',
+            '-c', 'phpunit.xml',
+            'tests/Feature/OAuthMysqlConcurrencyTest.php',
+            '--filter', $case.'$',
+            '--colors=never',
+        ], [0 => ['file', '/dev/null', 'r'], 1 => ['file', $outFile, 'w'], 2 => ['file', $errFile, 'w']], $pipes, dirname(__DIR__), $env);
         if (! is_resource($process)) {
             @unlink($outFile);
             @unlink($errFile);

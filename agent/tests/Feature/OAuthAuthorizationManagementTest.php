@@ -265,6 +265,88 @@ final class OAuthAuthorizationManagementTest extends TestCase
         $this->assertNull($row->refresh_expires_at);
     }
 
+    public function test_enabling_refresh_after_consent_cannot_issue_an_unpromised_refresh_token(): void
+    {
+        config(['cmf-agent.oauth.refresh_token' => false]);
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertDontSee(__('Offline access'));
+
+        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read offline_access'))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayHasKey('code', $query);
+
+        config(['cmf-agent.oauth.refresh_token' => true]);
+        $token = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => (string) $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ])->assertOk();
+
+        $this->assertNull($token->json('refresh_token'));
+        $this->assertSame('read', $token->json('scope'));
+        $this->assertNull(OAuthToken::query()->latest('id')->value('refresh_token_hash'));
+    }
+
+    public function test_authorization_code_only_client_cannot_receive_offline_access(): void
+    {
+        $client = $this->postJson('/oauth/register', [
+            'client_name' => 'Authorization Code Only',
+            'redirect_uris' => ['https://code-only.example.test/callback'],
+            'grant_types' => ['authorization_code'],
+            'token_endpoint_auth_method' => 'none',
+        ])->assertStatus(201)->json();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertDontSee(__('Offline access'));
+
+        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read offline_access'))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayHasKey('code', $query);
+
+        $token = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => (string) $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ])->assertOk();
+
+        $this->assertNull($token->json('refresh_token'));
+        $this->assertSame('read', $token->json('scope'));
+    }
+
+    public function test_legacy_refresh_chain_without_the_offline_marker_can_still_rotate(): void
+    {
+        $actor = $this->actor();
+        $client = $this->registerClient();
+        [$chain, $row, $token] = $this->grant($actor, $client, 'read offline_access');
+        OAuthToken::query()->whereKey($row->getKey())->update([
+            'abilities' => json_encode(['read', 'tool:registered_test_tool', 'tool:role_gated_read_test_tool']),
+        ]);
+
+        $this->actingAs($actor, 'web');
+        $rotated = $this->refresh($client, (string) $token->json('refresh_token'))->assertOk();
+
+        $this->assertIsString($rotated->json('refresh_token'));
+        $newRow = OAuthToken::query()
+            ->where('chain_id', $chain->chain_id)
+            ->orderByDesc('id')
+            ->firstOrFail();
+        $this->assertContains('offline_access', $newRow->abilities);
+    }
+
     public function test_consent_does_not_promise_offline_access_when_refresh_is_disabled(): void
     {
         config(['cmf-agent.oauth.refresh_token' => false]);

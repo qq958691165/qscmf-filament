@@ -103,7 +103,7 @@ final class AuthorizeController
             'redirectUri' => $redirectUri,
             'codeChallenge' => $challenge,
             'codeChallengeMethod' => 'S256',
-            'willIssueRefreshToken' => $this->issuer->willIssueRefreshToken($scopes),
+            'willIssueRefreshToken' => $this->issuer->willIssueRefreshToken($scopes, $client),
             'refreshTokenTtlDays' => $this->issuer->refreshTokenTtlDays(),
         ]);
     }

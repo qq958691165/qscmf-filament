@@ -39,6 +39,8 @@ final class OAuthIssuer
     /** @var list<string> */
     public const SCOPES = ['read', 'write', 'offline_access', 'tools'];
 
+    private const OFFLINE_ACCESS_ABILITY = 'offline_access';
+
     public function __construct(private readonly ?AuthorizationRevoker $revoker = null) {}
 
     /**
@@ -59,6 +61,11 @@ final class OAuthIssuer
     {
         $code = Pkce::random(32);
         $abilities = $this->abilitiesFor($scopes, $tools, $tenantSlug);
+
+        if ($this->willIssueRefreshToken($scopes, $client)) {
+            $abilities[] = self::OFFLINE_ACCESS_ABILITY;
+        }
+
         $chainId = $this->freshChainId();
 
         OAuthChain::query()->create([
@@ -247,7 +254,16 @@ final class OAuthIssuer
                 $this->revoker()->revokeAccessTokenId($row->access_token_id);
                 $row->forceFill(['revoked_at' => now()])->save();
 
-                return $this->issueTokenFor($user, $clientId, $clientName, $scopes, $tools, $abilities, (string) $row->chain_id);
+                return $this->issueTokenFor(
+                    $user,
+                    $clientId,
+                    $clientName,
+                    $scopes,
+                    $tools,
+                    $abilities,
+                    (string) $row->chain_id,
+                    refreshGrantAlreadyPresent: true,
+                );
             }, 3);
         } catch (RefreshInvalidGrant $invalid) {
             // Ending the chain happens in its own committed transaction AFTER this read
@@ -390,7 +406,16 @@ final class OAuthIssuer
      * @param  list<string>  $abilities
      * @return array{access_token: string, refresh_token: string|null, expires_in: int, scopes: list<string>, tools: list<string>, token: OAuthToken}
      */
-    private function issueTokenFor(Model $user, string $clientId, string $clientName, array $scopes, array $tools, array $abilities, string $chainId): array
+    private function issueTokenFor(
+        Model $user,
+        string $clientId,
+        string $clientName,
+        array $scopes,
+        array $tools,
+        array $abilities,
+        string $chainId,
+        bool $refreshGrantAlreadyPresent = false,
+    ): array
     {
         $ttlMinutes = max(1, (int) config('cmf-agent.oauth.access_token_ttl_minutes', 60));
 
@@ -405,7 +430,14 @@ final class OAuthIssuer
         $refreshHash = null;
         $refreshExpires = null;
 
-        if ($this->willIssueRefreshToken($scopes)) {
+        $canIssueRefresh = $this->willIssueRefreshToken($scopes)
+            && ($refreshGrantAlreadyPresent || in_array(self::OFFLINE_ACCESS_ABILITY, $abilities, true));
+
+        if ($canIssueRefresh) {
+            if (! in_array(self::OFFLINE_ACCESS_ABILITY, $abilities, true)) {
+                $abilities[] = self::OFFLINE_ACCESS_ABILITY;
+            }
+
             $refreshPlain = Pkce::random(48);
             $refreshHash = hash('sha256', $refreshPlain);
             $refreshExpires = now()->addDays($this->refreshTokenTtlDays());
@@ -514,10 +546,11 @@ final class OAuthIssuer
     }
 
     /** @param  array<int, string>  $scopes */
-    public function willIssueRefreshToken(array $scopes): bool
+    public function willIssueRefreshToken(array $scopes, ?OAuthClient $client = null): bool
     {
         return (bool) config('cmf-agent.oauth.refresh_token', true)
-            && in_array('offline_access', $scopes, true);
+            && in_array('offline_access', $scopes, true)
+            && ($client === null || $client->allowsGrant('refresh_token'));
     }
 
     public function refreshTokenTtlDays(): int
