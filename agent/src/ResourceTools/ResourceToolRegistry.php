@@ -232,9 +232,14 @@ final class ResourceToolRegistry
                         continue;
                     }
 
-                    // 只允许默认连接的资源开放 update；非默认连接资源不生成 update（调用期另行 fail closed）。
-                    if ($kind === 'update' && ! self::resourceOnDefaultConnection($resourceClass)) {
-                        Log::warning('CMF 资源工具：资源不在默认数据库连接，不生成 update。', ['resource' => $resourceClass]);
+                    // 只允许默认连接的资源开放写工具（create/update）：非默认连接资源仅保留 list/get 只读，
+                    // 不生成 create/update。连接判定取自资源查询的真实 Builder 连接，查询/模型异常一律
+                    // 视为非默认（fail closed）；调用期还会在 ResourceWriteTool::execute() 再拒绝一次。
+                    if (in_array($kind, ['create', 'update'], true) && ! self::resourceOnDefaultConnection($resourceClass)) {
+                        Log::warning('CMF 资源工具：资源不在默认数据库连接，不生成写工具。', [
+                            'resource' => $resourceClass,
+                            'kind' => $kind,
+                        ]);
 
                         continue;
                     }

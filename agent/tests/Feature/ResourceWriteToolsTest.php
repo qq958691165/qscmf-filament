@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Testing\TestResponse;
 use Laravel\Mcp\Request as McpRequest;
 use Laravel\Sanctum\SanctumServiceProvider;
+use Packstub\Agents\Facades\Agents;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\CmfAgentTool;
 use Quansitech\Cmf\Agent\ResourceTools\ResourceAgentTool;
@@ -22,8 +23,11 @@ use Quansitech\Cmf\Agent\ResourceTools\ResourceUpdateTool;
 use Quansitech\Cmf\Agent\ResourceTools\ResourceToolRegistry;
 use Quansitech\Cmf\Agent\ResourceTools\Support\FormFieldInspector;
 use Quansitech\Cmf\Agent\ResourceTools\Support\RecordSnapshot;
+use Filament\Facades\Filament;
+use Quansitech\Cmf\Agent\ResourceTools\Support\WriteVersionStore;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Models\WritableItem;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Resources\DefaultWritableTestResource;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\AdminPanelProvider;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\WriteTestPanelProvider;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Resources\WritableTestResource;
@@ -553,6 +557,13 @@ final class ResourceWriteToolsTest extends TestCase
 
         $candidates = ['alt_only', 'slug', 'body.detail', 'display_name', 'category'];
         config(['cmf-agent.resource_tools.resources.'.WritableTestResource::class.'.write_fields_include' => $candidates]);
+
+        // 先在默认连接上取到 create 实例（模拟旧缓存描述/旧授权仍持有该工具），
+        // 再切换资源查询连接：发现期不再生成任何写工具，但 schema 的真实列判定仍必须跟随
+        // 资源查询连接（getEloquentQuery()），而不是模型默认连接。
+        $prefix = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $create = $this->toolByName($prefix.'_create');
+
         WritableTestResource::$queryConnectionOverride = $connection;
         ResourceToolRegistry::flush();
 
@@ -562,23 +573,23 @@ final class ResourceWriteToolsTest extends TestCase
             $this->assertFalse($model->getConnection()->getSchemaBuilder()->hasColumn($model->getTable(), 'alt_only'), '默认连接上不应有 alt_only。');
             $this->assertSame($candidates, array_values(array_intersect($candidates, $model->getFillable())), '候选字段都应在 fillable 里，避免被 fillable 规则提前排除。');
 
-            $prefix = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
-            // 非默认连接的资源只生成 create；update 按“只允许默认连接”规则不生成。
-            $this->assertNotContains($prefix.'_update', array_map(
+            // 非默认连接资源发现期不生成 create/update，仅保留 list/get。
+            $generated = array_map(
                 static fn (string $class): string => (new $class)->name(),
                 $this->generatedClasses(),
-            ), '非默认连接资源不得生成 update');
-            foreach (['create' => 'create'] as $tool => $operation) {
-                $safeFields = FormFieldInspector::safeFields(WritableTestResource::class, $operation);
-                foreach ($candidates as $field) {
-                    $this->assertTrue($safeFields[$field]['rules_ok'] ?? false, "{$field} 必须通过表单检查（证明真实列过滤是唯一拦截点）。");
-                }
+            );
+            $this->assertNotContains($prefix.'_create', $generated, '非默认连接资源不得生成 create');
+            $this->assertNotContains($prefix.'_update', $generated, '非默认连接资源不得生成 update');
 
-                $properties = (array) $this->toolByName($prefix.'_'.$tool)->toArray()['inputSchema']['properties'];
-                // 只有写入连接独有的真实列 alt_only 放行；默认连接独有的 slug 不放行；
-                // body.detail（点路径）、display_name（访问器）、category（关联）一律不放行。
-                $this->assertSame(['alt_only'], array_values(array_intersect($candidates, array_keys($properties))), $tool);
+            $safeFields = FormFieldInspector::safeFields(WritableTestResource::class, 'create');
+            foreach ($candidates as $field) {
+                $this->assertTrue($safeFields[$field]['rules_ok'] ?? false, "{$field} 必须通过表单检查（证明真实列过滤是唯一拦截点）。");
             }
+
+            $properties = (array) $create->toArray()['inputSchema']['properties'];
+            // 只有写入连接独有的真实列 alt_only 放行；默认连接独有的 slug 不放行；
+            // body.detail（点路径）、display_name（访问器）、category（关联）一律不放行。
+            $this->assertSame(['alt_only'], array_values(array_intersect($candidates, array_keys($properties))), 'create');
         } finally {
             WritableTestResource::$queryConnectionOverride = null;
             DB::purge($connection);
@@ -606,18 +617,17 @@ final class ResourceWriteToolsTest extends TestCase
             $table->timestamps();
         });
 
-        WritableItem::$connectionOverride = 'writable_broken';
-
+        // 写工具只对默认连接开放：在默认连接上注入非约束错误（非默认连接不再生成 create）。
         try {
             $create = $this->toolByName(ResourceToolRegistry::toolNamePrefix(WritableTestResource::class).'_create');
             $this->actingAs($this->actor(), 'web');
 
             $thrown = false;
-            DB::connection('writable_broken')->listen(static function ($query) use (&$thrown): void {
+            DB::connection()->listen(static function ($query) use (&$thrown): void {
                 if (! $thrown && str_starts_with(strtolower(ltrim($query->sql)), 'insert into')) {
                     $thrown = true;
                     throw new \Illuminate\Database\QueryException(
-                        'writable_broken', $query->sql, $query->bindings, new \PDOException('simulated non-constraint failure'),
+                        DB::getDefaultConnection(), $query->sql, $query->bindings, new \PDOException('simulated non-constraint failure'),
                     );
                 }
             });
@@ -1716,6 +1726,189 @@ final class ResourceWriteToolsTest extends TestCase
             DB::purge('writable_wal_default');
             @unlink($file);
         }
+    }
+
+    /**
+     * W35：非默认连接资源只读——发现期不生成 create/update，旧缓存/旧授权的写工具在执行入口
+     * fail closed，业务表零写入且从不访问版本表；同一上下文的默认连接资源不受影响。
+     *
+     * 复现口径与外部终审一致：只按包内生产迁移部署（版本表只在默认连接），
+     * 非默认连接只有业务表，因此旧行为会在 create 后 verifyAndBump() 处报“并发版本存储不可用”。
+     */
+    public function test_non_default_connection_resource_generates_no_write_tools_and_forced_writes_never_touch_version_table(): void
+    {
+        $file = tempnam(sys_get_temp_dir(), 'cmf-w35-');
+        $this->assertNotFalse($file);
+
+        config(['database.connections.w35_alt' => [
+            'driver' => 'sqlite', 'database' => $file, 'prefix' => '', 'foreign_key_constraints' => true,
+        ]]);
+        DB::purge('w35_alt');
+
+        // 只执行包内生产迁移：默认连接有版本表；非默认连接没有（也不建）。
+        $this->assertTrue(Schema::hasTable(WriteVersionStore::TABLE), '默认连接必须已迁移版本表');
+        $this->assertFalse(Schema::connection('w35_alt')->hasTable(WriteVersionStore::TABLE), '非默认连接不应有版本表');
+
+        Schema::connection('w35_alt')->create('writable_items', function (Blueprint $table): void {
+            $table->id();
+            $table->string('slug')->nullable();
+            $table->string('title')->nullable();
+            $table->text('body')->nullable();
+            $table->integer('quantity')->nullable();
+            $table->boolean('is_active')->nullable();
+            $table->string('secret')->nullable();
+            $table->string('status')->nullable();
+            $table->string('opt_status')->nullable();
+            $table->string('sku')->nullable();
+            $table->string('locked')->nullable();
+            $table->string('edit_locked')->nullable();
+            $table->string('dyn_status')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('default_writable_items', function (Blueprint $table): void {
+            $table->id();
+            $table->string('title')->nullable();
+            $table->string('status')->nullable();
+            $table->timestamps();
+        });
+
+        // 混合配置：非默认连接资源（WritableTestResource）与默认连接资源（DefaultWritableTestResource）
+        // 同时开放四类工具，证明隔离不误伤默认资源。
+        config(['cmf-agent.resource_tools.resources' => [
+            WritableTestResource::class => ['tools' => ['list', 'get', 'create', 'update'], 'per_page' => 5, 'per_page_max' => 10],
+            DefaultWritableTestResource::class => ['tools' => ['list', 'get', 'create', 'update'], 'per_page' => 5, 'per_page_max' => 10],
+        ]]);
+
+        $panel = Filament::getCurrentPanel() ?? Filament::getPanel((string) config('cmf-agent.panel', 'admin'));
+        $this->assertNotNull($panel, '必须能取到 Filament 面板');
+        $originalResources = $panel->getResources();
+        $panel->resources([WritableTestResource::class, DefaultWritableTestResource::class]);
+
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $defaultSlug = ResourceToolRegistry::toolNamePrefix(DefaultWritableTestResource::class);
+
+        // 先在默认连接上生成写工具实例（模拟“旧缓存描述 / 旧授权”仍持有的 create/update）。
+        $cachedCreate = $this->toolByName($slug.'_create');
+        $cachedUpdate = $this->toolByName($slug.'_update');
+
+        WritableTestResource::$queryConnectionOverride = 'w35_alt';
+        WritableItem::$connectionOverride = 'w35_alt';
+        ResourceToolRegistry::flush();
+        // 面板 boot 阶段已完成，重设工具清单以反映刚覆盖的面板资源交集。
+        Agents::useTools(AgentPlugin::toolClasses($panel));
+
+        $observed = [];
+        DB::listen(function ($query) use (&$observed): void {
+            $observed[] = ['connection' => $query->connectionName, 'sql' => $query->sql];
+        });
+
+        try {
+            $user = $this->actor();
+            $token = $user->createToken('w35', array_merge(['read', 'write'], array_map(
+                static fn (string $name): string => 'tool:'.$name,
+                [
+                    $slug.'_list', $slug.'_get', $slug.'_create', $slug.'_update',
+                    $defaultSlug.'_list', $defaultSlug.'_get', $defaultSlug.'_create', $defaultSlug.'_update',
+                ],
+            )))->plainTextToken;
+
+            // 1) 发现期：非默认连接只有 list/get；默认连接四类工具都在。
+            $names = $this->mcpToolNames($this->listMcpTools($token)->assertOk());
+            $this->assertContains($slug.'_list', $names);
+            $this->assertContains($slug.'_get', $names);
+            $this->assertNotContains($slug.'_create', $names, '非默认连接资源发现期不得生成 create');
+            $this->assertNotContains($slug.'_update', $names, '非默认连接资源发现期不得生成 update');
+
+            foreach (['_list', '_get', '_create', '_update'] as $suffix) {
+                $this->assertContains($defaultSlug.$suffix, $names, '默认连接资源不得被隔离误伤：'.$suffix);
+            }
+
+            // 2) 真实 /mcp 直接 call 未生成的写工具名（含旧令牌/伪造名）：必须拒绝，
+            //    且错误信息不得是版本表缺失（证明没走到 verifyAndBump）。
+            foreach ([$slug.'_create', $slug.'_update'] as $forged) {
+                $response = $this->callMcpTool($token, $forged, ['title' => 'forged', 'status' => 'draft']);
+                $this->assertContains($response->getStatusCode(), [400, 200], '未生成的写工具必须被拒绝：'.$forged);
+                $rejected = $response->getStatusCode() === 400
+                    || (bool) $response->json('result.isError')
+                    || $response->json('error') !== null;
+                $this->assertTrue($rejected, '未生成的写工具必须被拒绝：'.$forged);
+
+                $body = json_encode($response->json(), JSON_UNESCAPED_UNICODE) ?: '';
+                $this->assertStringNotContainsString('并发版本存储不可用', $body, '不得暴露版本表缺失错误：'.$forged);
+            }
+
+            // 3) 旧缓存/旧授权持有的写工具实例：预览不声称可写，执行入口 fail closed。
+            $this->actingAs($user, 'web');
+            $this->assertSame([], $cachedCreate->preview(['title' => 'x']));
+            $this->assertSame([], $cachedUpdate->preview(['id' => 1, 'title' => 'x']));
+
+            foreach ([
+                [$cachedCreate, ['title' => 'cached', 'status' => 'draft']],
+                [$cachedUpdate, ['id' => 1, 'title' => 'cached']],
+            ] as [$tool, $arguments]) {
+                try {
+                    $this->invokeExecute($tool, new McpRequest($arguments));
+                    $this->fail('非默认连接资源的写工具必须 fail closed。');
+                } catch (ToolRejection $e) {
+                    $this->assertStringContainsString('不在默认数据库连接', $e->getMessage());
+                }
+            }
+
+            // 4) 业务表零行：任何写尝试都没有落库；非默认连接从未访问版本表。
+            $this->assertSame(0, DB::connection('w35_alt')->table('writable_items')->count(), '非默认连接业务表必须零行');
+            $this->assertSame([], $this->versionTableQueriesOn($observed, 'w35_alt'), '非默认连接的写尝试不得访问版本表');
+
+            // 5) 非默认连接 list/get 正常，且不依赖版本表。
+            DB::connection('w35_alt')->table('writable_items')->insert([
+                'title' => 'alt-row', 'status' => 'draft', 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            $altId = (int) DB::connection('w35_alt')->table('writable_items')->value('id');
+
+            $listPayload = json_decode((string) $this->callMcpTool($token, $slug.'_list', [])->assertOk()->json('result.content.0.text'), true);
+            $this->assertIsArray($listPayload);
+            $this->assertNotEmpty($listPayload['records'], '非默认连接 list 必须可用');
+            $this->assertArrayNotHasKey('version', $listPayload['records'][0], '非默认连接 list 不得输出 version');
+            $this->assertArrayNotHasKey('snapshot', $listPayload['records'][0]);
+
+            $getPayload = json_decode((string) $this->callMcpTool($token, $slug.'_get', ['id' => $altId])->assertOk()->json('result.content.0.text'), true);
+            $this->assertIsArray($getPayload);
+            $this->assertSame('alt-row', $getPayload['record']['title']);
+            $this->assertArrayNotHasKey('version', $getPayload);
+            $this->assertArrayNotHasKey('snapshot', $getPayload);
+            $this->assertSame([], $this->versionTableQueriesOn($observed, 'w35_alt'), '非默认连接 list/get 不得访问版本表');
+
+            // 6) 同一上下文里的默认连接资源仍可写，并正常推进版本（0 → 1）。
+            $createResponse = $this->callMcpTool($token, $defaultSlug.'_create', ['title' => 'default-row', 'status' => 'draft'])->assertOk();
+            $this->assertFalse((bool) $createResponse->json('result.isError'), json_encode($createResponse->json(), JSON_UNESCAPED_UNICODE) ?: '');
+            $createPayload = json_decode((string) $createResponse->json('result.content.0.text'), true);
+            $this->assertIsArray($createPayload);
+            $this->assertSame('default-row', $createPayload['record']['title']);
+            $this->assertSame(1, $createPayload['version']);
+            $this->assertSame(1, DB::table('default_writable_items')->count(), '默认连接资源必须真实落库');
+        } finally {
+            $panel->resources($originalResources);
+            WritableTestResource::$queryConnectionOverride = null;
+            WritableItem::$connectionOverride = null;
+            ResourceToolRegistry::flush();
+            DB::purge('w35_alt');
+            @unlink($file);
+        }
+    }
+
+    /**
+     * @param  list<array{connection: string|null, sql: string}>  $observed
+     * @return list<string>
+     */
+    private function versionTableQueriesOn(array $observed, string $connection): array
+    {
+        return array_values(array_map(
+            static fn (array $row): string => $row['sql'],
+            array_filter(
+                $observed,
+                static fn (array $row): bool => $row['connection'] === $connection
+                    && str_contains($row['sql'], WriteVersionStore::TABLE),
+            ),
+        ));
     }
 
     // ---------------------------------------------------------------------

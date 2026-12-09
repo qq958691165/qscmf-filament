@@ -125,9 +125,21 @@ abstract class ResourceWriteTool extends ResourceAgentTool
 
     protected function execute(Request $request): array
     {
+        // 非默认连接资源仅只读：旧缓存描述、旧授权或伪造工具名到达执行入口时，
+        // 必须在进入任何业务写入/事务之前拒绝，且不访问版本表（fail closed）。
+        $this->assertWritableConnection();
+
         return $this->operation() === 'create'
             ? $this->executeCreate($request)
             : $this->executeUpdate($request);
+    }
+
+    /** 非默认连接资源只读：写工具一律 fail closed（不进入业务写入、不访问版本表）。 */
+    private function assertWritableConnection(): void
+    {
+        if (! $this->resourceIsOnDefaultConnection()) {
+            throw new ToolRejection('该资源不在默认数据库连接，Agent 写工具未开放（非默认连接仅支持 list/get）。');
+        }
     }
 
     /**
@@ -391,7 +403,7 @@ abstract class ResourceWriteTool extends ResourceAgentTool
             'id' => $keyAllowed ? $keyValue : null,
         ];
 
-        if ($keyAllowed) {
+        if ($keyAllowed && $this->resourceIsOnDefaultConnection()) {
             $response['version'] = $this->versionStore()->current($written);
         }
 
@@ -951,6 +963,11 @@ abstract class ResourceWriteTool extends ResourceAgentTool
 
     public function preview(array $arguments): array
     {
+        // 非默认连接资源不提供写工具，预览也不得声称可写（与 execute() 同一判定）。
+        if (! $this->resourceIsOnDefaultConnection()) {
+            return [];
+        }
+
         if ($this->operation() === 'create') {
             return $this->previewCreate($arguments);
         }

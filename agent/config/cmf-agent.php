@@ -131,6 +131,8 @@ return [
         | unscoped MCP token from driving a write tool.
         |
         */
+        // 写工具（create/update）只对默认数据库连接上的资源生成与执行：非默认连接资源仅保留
+        // list/get 只读，不生成也不执行写工具，其 list/get 也不会访问版本表。
         'write_tools' => [
             'enabled' => env('CMF_AGENT_WRITE_TOOLS', false),
 

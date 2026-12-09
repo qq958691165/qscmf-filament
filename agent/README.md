@@ -338,4 +338,4 @@ php artisan route:list --path=mcp -v
 
 v2 使用现有 APP_KEY 域分离派生 HMAC-SHA256，完整主表原始字段（含 hidden/bypass）继续参与变化检测，但不输出这些字段。缺失或非法 APP_KEY 时不签发快照且更新失败关闭。v1 快照拒收；APP_KEY 轮换使已有 v2 快照失效，客户端必须重读。不新增生产密钥配置，也不要求本次部署轮换 APP_KEY。
 
-仅默认连接开放 update；快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 读取都必须有 read scope（含 allow_all）；write scope 不隐含 read。
+仅默认数据库连接上的资源开放写工具（create/update）；非默认连接资源只保留 list/get 只读，不生成也不执行 create/update，其 list/get 也不访问 `cmf_agent_write_versions`（版本表由迁移只在默认连接创建）。快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 读取都必须有 read scope（含 allow_all）；write scope 不隐含 read。

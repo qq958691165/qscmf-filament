@@ -52,7 +52,7 @@
 - resources=[] 保持不开放；tools=[] 保持不生成。exclude 在发现与调用两层拒绝。分页上限取硬上限 50、全局及资源限制最小值；名称和持久绑定仍强制稳定。
 - update 业务字段均可省略，但已提交必填字段仍不得为空。空 fillable 仅在明确 guarded=[]、候选可 fill 且 write_fields 显式点名时放行。
 - 首版仅为整数主键生成 get/update；字符串或 UUID 主键保留 list，不自动提供 get/update。is_first_party 缺省 false，仅严格布尔 true 显示第一方身份，不代表第三方安全认证。
-- read/write 为独立 scope，write 不隐含 read；update 强制快照且仅限默认连接，不实施跨连接版本表 DDL。SQLite 功能回归不能证明 MySQL/PostgreSQL 真并发、生产升级或性能预算通过。
+- read/write 为独立 scope，write 不隐含 read；update 强制快照。写工具（create/update）只对默认连接资源生成与执行，非默认连接资源仅 list/get 只读；版本表只在默认连接建表，不实施跨连接版本表 DDL。SQLite 功能回归不能证明 MySQL/PostgreSQL 真并发、生产升级或性能预算通过。
 
 
 ## update 客户端并发契约（snapshot v2）
@@ -63,4 +63,4 @@
 
 v2 使用现有 APP_KEY 域分离派生 HMAC-SHA256，完整主表原始字段（含 hidden/bypass）继续参与变化检测，但不输出这些字段。缺失或非法 APP_KEY 时不签发快照且更新失败关闭。v1 快照拒收；APP_KEY 轮换使已有 v2 快照失效，客户端必须重读。不新增生产密钥配置，也不要求本次部署轮换 APP_KEY。
 
-仅默认连接开放 update；快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 读取都必须有 read scope（含 allow_all）；write scope 不隐含 read。
+仅默认数据库连接上的资源开放写工具（create/update）；非默认连接资源只保留 list/get 只读，不生成也不执行 create/update，其 list/get 也不访问 `cmf_agent_write_versions`（版本表由迁移只在默认连接创建）。快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 读取都必须有 read scope（含 allow_all）；write scope 不隐含 read。

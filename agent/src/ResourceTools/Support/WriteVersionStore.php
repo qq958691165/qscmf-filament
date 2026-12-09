@@ -6,6 +6,7 @@ namespace Quansitech\Cmf\Agent\ResourceTools\Support;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
 use Quansitech\Cmf\Agent\ToolRejection;
 
 /**
@@ -32,6 +33,8 @@ final class WriteVersionStore
     /** 读取当前版本（不存在时 0）。用于 get/list 回显与无变更判断；不写库、不加锁。 */
     public function current(Model $record): int
     {
+        $this->assertDefaultConnection($record);
+
         $key = $this->recordKey($record);
 
         if ($key === null) {
@@ -56,6 +59,8 @@ final class WriteVersionStore
      */
     public function versionsFor(string $modelClass, array $keys): array
     {
+        $this->assertDefaultConnection(new $modelClass);
+
         $keys = array_values(array_map('strval', $keys));
 
         if ($keys === []) {
@@ -101,6 +106,8 @@ final class WriteVersionStore
      */
     public function verifyAndBump(Model $record, ?int $expected): int
     {
+        $this->assertDefaultConnection($record);
+
         $key = $this->recordKey($record);
 
         if ($key === null) {
@@ -155,6 +162,17 @@ final class WriteVersionStore
             return $fn();
         } catch (QueryException $e) {
             throw new ToolRejection('并发版本存储不可用（请确认已执行 cmf-agent 迁移后重试）。');
+        }
+    }
+
+    /**
+     * 版本表只在默认连接创建（见迁移 2026_12_12_000001）：非默认连接资源不提供写工具，
+     * 任何到达版本存储的调用都视为程序错误，显式拒绝而不是伪装成“迁移未执行”。
+     */
+    private function assertDefaultConnection(Model $record): void
+    {
+        if ($record->getConnection()->getName() !== DB::getDefaultConnection()) {
+            throw new ToolRejection('非默认数据库连接资源不提供写版本存储（仅默认连接支持 create/update）。');
         }
     }
 

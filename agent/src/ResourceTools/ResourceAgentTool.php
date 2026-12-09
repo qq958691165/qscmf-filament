@@ -105,7 +105,7 @@ abstract class ResourceAgentTool extends CmfAgentTool
     {
         if ($this->resourceIsExcluded()
             || (($this instanceof ResourceGetTool || $this instanceof ResourceUpdateTool) && ! $this->keyIsInteger())
-            || ($this instanceof ResourceUpdateTool && ! $this->resourceIsOnDefaultConnection())) {
+            || ($this instanceof ResourceWriteTool && ! $this->resourceIsOnDefaultConnection())) {
             return false;
         }
 
@@ -182,9 +182,10 @@ abstract class ResourceAgentTool extends CmfAgentTool
             throw new ToolRejection('该资源未对 Agent 开放。');
         }
 
-        // 非默认连接资源不开放 update；即使缓存了旧工具描述或旧授权，也在执行入口 fail closed。
-        if ($this instanceof ResourceUpdateTool && ! $this->resourceIsOnDefaultConnection()) {
-            throw new ToolRejection('该资源不在默认数据库连接，Agent 更新工具未开放。');
+        // 非默认连接资源不开放任何写工具（create/update）：即使缓存了旧工具描述或旧授权，
+        // 也在执行入口 fail closed，绝不进入业务写入或访问版本表。
+        if ($this instanceof ResourceWriteTool && ! $this->resourceIsOnDefaultConnection()) {
+            throw new ToolRejection('该资源不在默认数据库连接，Agent 写工具未开放（非默认连接仅支持 list/get）。');
         }
 
         $actor = auth()->user();
