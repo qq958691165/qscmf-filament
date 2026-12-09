@@ -28,11 +28,11 @@ use RuntimeException;
  * a replay can revoke exactly that one authorization's live tokens instead of
  * guessing by (client, user) and collaterally revoking unrelated grants.
  *
- * The token abilities are resolved with AgentTokens::abilities() while the
- * person is authenticated on the consent screen, then stored on the code and
- * token rows. The token endpoint itself carries no session, so resolving them
- * there would see an empty tool list; carrying them forward keeps the minted
- * token identical to the confirmed read/write capabilities.
+ * The consent screen snapshots the tool names the person's current role allows
+ * within the requested read/write scopes. OAuthIssuer stores those names and
+ * resolves their tool abilities while the person is authenticated; the token
+ * endpoint itself carries no session. Later role checks still run on every MCP
+ * call, so this snapshot can only narrow access below the role's current grant.
  */
 final class OAuthIssuer
 {
@@ -130,7 +130,9 @@ final class OAuthIssuer
 
                 $user = $row->user;
 
-                if (! $user instanceof Model) {
+                if (! $user instanceof Model
+                    || (string) $user->getMorphClass() !== (string) $row->user_type
+                    || (string) $user->getKey() !== (string) $row->user_id) {
                     throw new OAuthException('invalid_grant', 'Authorization code has no user.');
                 }
 
@@ -215,13 +217,17 @@ final class OAuthIssuer
                     throw new RefreshReuse((string) $row->chain_id);
                 }
 
-                if ($row->refresh_expires_at !== null && $row->refresh_expires_at->isPast()) {
+                $refreshExpiresAt = $row->effectiveRefreshExpiresAt();
+
+                if ($refreshExpiresAt === null || $refreshExpiresAt->isPast()) {
                     throw new OAuthException('invalid_grant', 'Refresh token has expired.');
                 }
 
                 $user = $row->user;
 
-                if (! $user instanceof Model) {
+                if (! $user instanceof Model
+                    || (string) $user->getMorphClass() !== (string) $row->user_type
+                    || (string) $user->getKey() !== (string) $row->user_id) {
                     throw new OAuthException('invalid_grant', 'Refresh token has no user.');
                 }
 
@@ -345,10 +351,37 @@ final class OAuthIssuer
         $this->revoker()->revokeAccessTokenId($accessTokenId);
     }
 
-    /** Revoke every token issued under one authorization chain (all rotations). */
-    public function revokeChain(?string $chainId): void
+    /**
+     * Owner-scoped UI/API revocation. Audit only the call that atomically won
+     * the active -> revoked transition; duplicate clicks are still safe and
+     * reconcile any token rows left by an interrupted earlier attempt.
+     *
+     * @return array{chain: OAuthChain, transitioned: bool}|null
+     */
+    public function revokeAuthorizationForOwner(int $chainRowId, Model $owner): ?array
     {
-        $this->revoker()->revokeChain($chainId);
+        $result = $this->revoker()->revokeOwnedChain($chainRowId, $owner);
+
+        if ($result !== null && $result['transitioned']) {
+            $chain = $result['chain'];
+
+            $this->log('revoke_ui', $chain->client_id, (int) $chain->user_id, [
+                'source' => 'agent_guide',
+                'chain_row_id' => (int) $chain->getKey(),
+                'chain_id' => $chain->chain_id,
+            ]);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Revoke every token issued under one authorization chain (all rotations).
+     * Returns true only for the call that atomically moved the chain to revoked.
+     */
+    public function revokeChain(?string $chainId): bool
+    {
+        return $this->revoker()->revokeChain($chainId);
     }
 
     /**
@@ -372,10 +405,10 @@ final class OAuthIssuer
         $refreshHash = null;
         $refreshExpires = null;
 
-        if ((bool) config('cmf-agent.oauth.refresh_token', true) && in_array('offline_access', $scopes, true)) {
+        if ($this->willIssueRefreshToken($scopes)) {
             $refreshPlain = Pkce::random(48);
             $refreshHash = hash('sha256', $refreshPlain);
-            $refreshExpires = now()->addDays((int) config('cmf-agent.oauth.refresh_token_ttl_days', 1));
+            $refreshExpires = now()->addDays($this->refreshTokenTtlDays());
         }
 
         $row = OAuthToken::query()->create([
@@ -443,10 +476,53 @@ final class OAuthIssuer
         }
 
         try {
-            return AgentTokens::abilities($abilities, array_values($tools), $tenantSlug);
+            $resolved = AgentTokens::abilities($abilities, array_values($tools), $tenantSlug);
+
+            // An empty snapshot must stay distinct from "no tool scope": the
+            // latter means every tool the role allows, which would let a tool
+            // registered after consent become visible. The empty suffix is an
+            // inert marker because no real MCP tool can have an empty name.
+            if ($tools === []) {
+                $resolved[] = 'tool:';
+            }
+
+            return $resolved;
         } catch (InvalidArgumentException $exception) {
             throw new OAuthException('invalid_request', $exception->getMessage());
         }
+    }
+
+    /**
+     * Snapshot the currently role-allowed tools that fit the requested scopes.
+     *
+     * @param  array<int, string>  $scopes
+     * @return list<string>
+     */
+    public function toolsForScopes(array $scopes): array
+    {
+        $canRead = in_array('read', $scopes, true);
+        $canWrite = in_array('write', $scopes, true);
+        $tools = [];
+
+        foreach (AgentTokens::availableTools() as $name => $tool) {
+            if (($canRead && $tool['readOnly']) || ($canWrite && ! $tool['readOnly'])) {
+                $tools[] = $name;
+            }
+        }
+
+        return $tools;
+    }
+
+    /** @param  array<int, string>  $scopes */
+    public function willIssueRefreshToken(array $scopes): bool
+    {
+        return (bool) config('cmf-agent.oauth.refresh_token', true)
+            && in_array('offline_access', $scopes, true);
+    }
+
+    public function refreshTokenTtlDays(): int
+    {
+        return max(1, (int) config('cmf-agent.oauth.refresh_token_ttl_days', 1));
     }
 
     /**

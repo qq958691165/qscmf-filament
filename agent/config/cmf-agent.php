@@ -148,16 +148,16 @@ return [
     |--------------------------------------------------------------------------
     |
     | Lets outside MCP clients sign in through the panel itself and receive an
-    | agent access token the person ticked the tools for. Off by default: the
-    | whole authorization server only exists when enabled. The residual risk
-    | (MCP side has no per-call approval popup) is contained by making a token
-    | carry only the tools the person explicitly ticked, with the write scope
-    | a separate opt-in.
+    | agent access token scoped to the tools the person's role allowed at
+    | confirmation. Off by default: the whole authorization server only exists
+    | when enabled. The residual risk (MCP side has no per-call approval popup)
+    | is contained by the tool-name snapshot, the separate write scope, and a
+    | fresh role check on every call.
     |
     |  path                          route prefix for the OAuth endpoints
     |  access_token_ttl_minutes      lifetime of the issued Sanctum token
-    |  refresh_token               issue a rotating refresh token
-    |  refresh_token_ttl_days      lifetime of the refresh token (default 1 day)
+    |  refresh_token               allow issuing a rotating refresh token for offline_access
+    |  refresh_token_ttl_days      lifetime of each newly issued refresh token; existing rows keep their expiry
     |  code_ttl_seconds            lifetime of an authorization code
     |  dynamic_client_registration RFC 7591 self-service client sign-up
     |  allowed_loopback_redirects  allow http://127.0.0.1 / localhost redirects

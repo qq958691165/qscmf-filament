@@ -7,10 +7,10 @@
 - 手动 `/admin/agent-access` 签发页永久移除，不提供恢复开关；残留缓存路由和旧 Livewire 快照也被拒绝。此变更是 OAuth-only 产品选择，旧书签和旧操作说明不再适用。
 - 使用公开 `/agent-connect` 或面板 `/admin/agent-guide` 的说明，让支持 OAuth 授权码 + PKCE（S256）的客户端重新发起授权。登录后的同意页会显示当前账号和请求的 read/write 范围；核对后只确认一次，不再逐工具勾选。地址前缀以实际部署配置为准；不支持 OAuth 的客户端需要升级或替换，不能通过旧签发页取得新令牌。
 - `read` 与 `write` 现在是相互独立的 scope：`write` 不再隐含 `read`。此前按“write 即包含读”迁移的 write-only 客户端必须重新授权并显式申请所需 scope（只读工具需 `read`，写工具需 `write`）；仅持 `write` 的令牌不能调用 list/get，仅持 `read` 的令牌不能调用写工具。
-- 同意页确认后，令牌覆盖当前账号角色在请求 scope 内允许的工具；空 tools 列表表示该角色范围内的全部工具，角色后续变化会在之后调用时生效。客户端不能在提交阶段把 read 请求改成 read write。
+- 同意页确认时快照当前账号角色在请求 scope 内允许的工具名，并签发对应 `tool:{name}` 能力；之后新增工具或角色放宽不会进入旧授权，角色收紧仍会在每次调用时再次拦截。确认时无可用工具也保持空快照，不退化成全部工具。客户端不能在提交阶段把 read 请求改成 read write，也不能新增 `offline_access` 等未展示的 scope。
 - 原手动 Sanctum PAT 不因页面移除自动全部失效，也不会自动转成 OAuth 授权链。仍满足当前 MCP 的认证、有效期、显式 read/write、工具范围和 Manage:AgentToken 权限检查者可能继续调用。管理员如需退役它们，应单独识别并撤销对应 PAT，不要清空整个 personal_access_tokens 表。
 - OAuth access token 仍由 Sanctum 承载。正常轮换时客户端必须保存新的 refresh token；旧值重放会触发对应授权链撤销，不能把失败请求无限重试。
-- Access token 默认有效期保持 60 分钟；refresh token 默认有效期由 30 天改为 1 天，且仍只在请求 `offline_access` 时签发。升级不会延长已经签发的 refresh token，客户端应按新的默认时长重新评估续期与重新授权策略。
+- Access token 默认有效期保持 60 分钟；refresh token 默认有效期由 30 天改为 1 天，且只在请求 `offline_access`、系统允许签发时展示承诺并实际签发。旧授权在轮换前保持原有效期；每次实际签发新 refresh token 才读取当时的 `refresh_token_ttl_days`，不会追溯改写旧到期时间。历史 `refresh_expires_at=null` 的 refresh 行按旧 30 天策略从 `created_at` 推算并回填，null 不代表无限期，也不绕过撤销或过期判断。
 - 登录后的 `/admin/agent-guide` 新增当前账号的已授权客户端列表和整链撤销；公开 `/agent-connect` 仍不包含账号或授权数据。`oauth.enabled=false` 不影响已有授权的查看/撤销，OAuth 表缺失时说明页主体安全降级。
 - `agent_access`（env 名仍为 `CMF_AGENT_ACCESS_PAGE`）沿用旧键，但只阻止新授权同意并令说明页显示维护态；它不关闭 token/refresh/revoke 端点，也不撤销现有 PAT。`oauth.enabled=false` 关闭 OAuth 路由（含缓存路由的请求检查），不是 PAT 撤销机制。停止 MCP 调用应关闭 `enable_packstub_mcp` 或撤销具体令牌。
 - 旧 CMF `/mcp/admin` 不由本模块提供。旧表删除、用户类型合并等历史迁移是否已经执行，必须由宿主检查；本次新增迁移不会自动把旧系统令牌转换为 OAuth。客户端应按当前说明改用实际 MCP 地址并重新授权。
@@ -32,6 +32,8 @@
 | `database/migrations/2026_12_11_000001_add_chain_id_and_revoke_legacy_oauth.php` | 兼容已执行早期基础迁移的宿主：补 chains 表与 chain_id 列；从已有 codes/tokens 回填链；对 chain_id 为 NULL 的旧 OAuth token 标记撤销，并删除其 access_token_id 精确关联的 PAT；消费无链且未消费的授权码 | down 有意为空，不恢复被删 PAT、不还原撤销/消费状态、不删除链字段；重新授权是恢复这些客户端访问的方式 |
 | `database/migrations/2026_12_12_000001_create_cmf_agent_write_versions_table.php` | 创建 cmf_agent_write_versions，存储资源记录的乐观并发版本 | down 删除版本表与版本历史，不能视为无损操作；运行中的写工具依赖此表 |
 | `database/migrations/2026_12_13_000001_add_user_lookup_index_to_cmf_agent_oauth_chains.php` | 为 OAuthChain 的 user_type + user_id 授权列表查询补复合索引；已有等价索引时跳过 | down 仅在存在本迁移命名的索引时删除；不删除授权数据 |
+| `database/migrations/2026_12_14_000001_enforce_binary_user_type_collation.php` | 在 MySQL/MariaDB 把 chains/codes/tokens 的 `user_type` 改为 `utf8mb4_bin`，使 morph type 大小写严格隔离；SQLite 无操作，运行时 owner 查询也不依赖该迁移 | down 有意为空，不回退为大小写不敏感比较 |
+| `database/migrations/2026_12_14_000002_backfill_legacy_oauth_refresh_expiry.php` | 对 `refresh_token_hash` 非空且 `refresh_expires_at` 为 null 的历史行，按 `created_at + 30 天` 回填；无 refresh token 的行保持 null | down 有意为空，避免重新引入 null=永不过期的歧义 |
 
 补偿迁移不是“撤销所有旧令牌”：只按无链 OAuth token 记录中的 access_token_id 删除对应 PAT；无关手动 PAT 不在该筛选范围。全新安装的基础迁移已经创建链结构，通常没有旧授权需要撤销；升级前仍须检查实际数据。
 

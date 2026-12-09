@@ -96,19 +96,52 @@ final class AuthorizationRevoker
         }
     }
 
-    /** Revoke every token issued under one authorization chain (all rotations). */
-    public function revokeChain(?string $chainId): void
+    /**
+     * Revoke one chain selected by its local row id AND its exact morph owner.
+     * Locking the owner-scoped row before delegating to revokeChain keeps a
+     * forged/cross-owner id from reaching the chain, and serialises duplicate
+     * clicks so only one reports the active -> revoked transition.
+     *
+     * @return array{chain: OAuthChain, transitioned: bool}|null
+     */
+    public function revokeOwnedChain(int $chainRowId, Model $owner): ?array
+    {
+        return DB::transaction(function () use ($chainRowId, $owner): ?array {
+            $chain = OAuthChain::query()
+                ->whereKey($chainRowId)
+                ->forMorphOwner($owner)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $chain instanceof OAuthChain) {
+                return null;
+            }
+
+            $transitioned = $this->revokeChain($chain->chain_id);
+            $chain->refresh();
+
+            return ['chain' => $chain, 'transitioned' => $transitioned];
+        }, 3);
+    }
+
+    /**
+     * Revoke every token issued under one authorization chain (all rotations).
+     * The boolean says whether this call made the one-way active -> revoked
+     * transition, which lets callers emit a single idempotent audit event.
+     */
+    public function revokeChain(?string $chainId): bool
     {
         if ($chainId === null || trim($chainId) === '') {
-            return;
+            return false;
         }
 
-        DB::transaction(function () use ($chainId): void {
+        return DB::transaction(function () use ($chainId): bool {
             // 1. Lock the stable chain row first — the same first lock refresh() and
             //    replay detection take, so all mutations on a chain serialise.
             $chain = OAuthChain::query()->where('chain_id', $chainId)->lockForUpdate()->first();
+            $transitioned = $chain instanceof OAuthChain && ! $chain->isRevoked();
 
-            if ($chain instanceof OAuthChain && ! $chain->isRevoked()) {
+            if ($transitioned) {
                 $chain->forceFill(['revoked_at' => now()])->save();
             }
 
@@ -128,6 +161,8 @@ final class AuthorizationRevoker
                     $row->forceFill(['revoked_at' => now()])->save();
                 }
             }
+
+            return $transitioned;
         }, 3);
     }
 

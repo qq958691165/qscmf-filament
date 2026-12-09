@@ -19,7 +19,6 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\PersonalAccessToken;
 use Packstub\Agents\Facades\Agents;
-use Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\OAuth\OAuthIssuer;
@@ -143,40 +142,51 @@ class AgentGuide extends Page implements HasTable
 
     /**
      * Revoke by this package's chain row id, never by a client-supplied chain id.
-     * Re-reading the owner-scoped row makes a forged Livewire payload and a
-     * request from another account a no-op.
+     * The owner-scoped locked row makes a forged Livewire payload and a request
+     * from another account return a clear, non-mutating outcome.
      */
-    public function revokeAuthorization(int $chainRowId): void
+    public function revokeAuthorization(int $chainRowId): bool
     {
         $actor = Filament::auth()->user();
 
         if (! $actor instanceof Model || ! $this->authorizationSchemaAvailable()) {
-            return;
+            Notification::make()
+                ->title(__('Authorization not found'))
+                ->warning()
+                ->send();
+
+            return false;
         }
 
-        $chain = OAuthChain::query()
-            ->whereKey($chainRowId)
-            ->where('user_type', $actor->getMorphClass())
-            ->where('user_id', $actor->getKey())
-            ->first();
+        $result = app(OAuthIssuer::class)->revokeAuthorizationForOwner($chainRowId, $actor);
 
-        if (! $chain instanceof OAuthChain) {
-            return;
+        if ($result === null) {
+            Notification::make()
+                ->title(__('Authorization not found'))
+                ->warning()
+                ->send();
+
+            return false;
         }
 
-        $wasRevoked = $chain->isRevoked();
-        app(AuthorizationRevoker::class)->revokeChain($chain->chain_id);
+        $chain = $result['chain'];
+        $revoked = $result['transitioned'];
 
-        if (! $wasRevoked) {
-            app(OAuthIssuer::class)->log('revoke_ui', $chain->client_id, (int) $chain->user_id, [
-                'source' => 'agent_guide',
-            ]);
-
+        if ($revoked) {
             Notification::make()
                 ->title(__('Authorization revoked'))
                 ->success()
                 ->send();
+
+            return true;
         }
+
+        Notification::make()
+            ->title(__('Authorization is already revoked'))
+            ->warning()
+            ->send();
+
+        return false;
     }
 
     private function authorizationQuery(): Builder
@@ -189,8 +199,7 @@ class AgentGuide extends Page implements HasTable
 
         return OAuthChain::query()
             ->with(['client', 'authorizationCodes'])
-            ->where('user_type', $actor->getMorphClass())
-            ->where('user_id', $actor->getKey())
+            ->forMorphOwner($actor)
             ->whereNull('revoked_at')
             ->where(function (Builder $chains): void {
                 $chains
@@ -210,10 +219,7 @@ class AgentGuide extends Page implements HasTable
                     })
                     ->orWhereHas('tokens', function (Builder $tokens): void {
                         $tokens
-                            ->whereNull('revoked_at')
-                            ->whereNotNull('refresh_token_hash')
-                            ->whereNotNull('refresh_expires_at')
-                            ->where('refresh_expires_at', '>', now())
+                            ->whereRefreshUsable()
                             ->whereHas('accessToken', function (Builder $pat): void {
                                 $this->constrainBackingPatToTokenOwner($pat);
                             });
@@ -223,15 +229,22 @@ class AgentGuide extends Page implements HasTable
 
     private function constrainBackingPatToTokenOwner(Builder $pat): void
     {
-        $pat
-            ->whereColumn(
-                (new PersonalAccessToken)->qualifyColumn('tokenable_type'),
-                (new OAuthToken)->qualifyColumn('user_type'),
-            )
-            ->whereColumn(
-                (new PersonalAccessToken)->qualifyColumn('tokenable_id'),
-                (new OAuthToken)->qualifyColumn('user_id'),
-            );
+        $grammar = $pat->getQuery()->getGrammar();
+        $patTypeColumn = (new PersonalAccessToken)->qualifyColumn('tokenable_type');
+        $tokenTypeColumn = (new OAuthToken)->qualifyColumn('user_type');
+        $patType = $grammar->wrap($patTypeColumn);
+        $tokenType = $grammar->wrap($tokenTypeColumn);
+
+        match ($pat->getModel()->getConnection()->getDriverName()) {
+            'mysql', 'mariadb' => $pat->whereRaw('BINARY '.$patType.' = BINARY '.$tokenType),
+            'sqlite' => $pat->whereRaw($patType.' COLLATE BINARY = '.$tokenType.' COLLATE BINARY'),
+            default => $pat->whereColumn($patTypeColumn, $tokenTypeColumn),
+        };
+
+        $pat->whereColumn(
+            (new PersonalAccessToken)->qualifyColumn('tokenable_id'),
+            (new OAuthToken)->qualifyColumn('user_id'),
+        );
     }
 
     private function clientName(OAuthChain $chain): string

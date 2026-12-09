@@ -30,9 +30,9 @@ use Symfony\Component\HttpFoundation\RedirectResponse;
  * answer with a 302 straight back to the client. A Livewire component submits
  * through /livewire/update, which cannot honour that contract.
  *
- * Consent is a scoped grant: the token carries only the requested read/write
- * abilities, and an empty tools list means every matching tool the person's
- * current role allows. The role is checked again on every later tool call.
+ * Consent is a scoped grant: the token carries the requested read/write
+ * abilities plus a snapshot of the tool names the role allowed at confirmation.
+ * The role is checked again on every later tool call.
  */
 final class AuthorizeController
 {
@@ -103,6 +103,8 @@ final class AuthorizeController
             'redirectUri' => $redirectUri,
             'codeChallenge' => $challenge,
             'codeChallengeMethod' => 'S256',
+            'willIssueRefreshToken' => $this->issuer->willIssueRefreshToken($scopes),
+            'refreshTokenTtlDays' => $this->issuer->refreshTokenTtlDays(),
         ]);
     }
 
@@ -160,9 +162,8 @@ final class AuthorizeController
         }
 
         try {
-            // An empty tools list deliberately means every matching tool the role
-            // allows, including tools added or removed by later role changes.
-            $issued = $this->issuer->issueCode($actor, $client, $redirectUri, $scopes, [], $challenge, $tenantSlug);
+            $tools = $this->issuer->toolsForScopes($scopes);
+            $issued = $this->issuer->issueCode($actor, $client, $redirectUri, $scopes, $tools, $challenge, $tenantSlug);
         } catch (OAuthException $exception) {
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }

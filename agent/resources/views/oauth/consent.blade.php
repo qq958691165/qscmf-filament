@@ -106,12 +106,12 @@
                         </p>
                     </div>
                 </div>
-                @if (in_array('offline_access', $scopes, true))
+                @if ($willIssueRefreshToken)
                     <div class="scope offline">
                         <span class="scope-icon" aria-hidden="true">O</span>
                         <div>
                             <strong>{{ __('Offline access') }}</strong>
-                            <p>{{ __('This client can refresh access without asking you to sign in again until the refresh token expires or you revoke access.') }}</p>
+                            <p>{{ __('This client can refresh access without asking you to sign in again for :days days, until the refresh token expires or you revoke access.', ['days' => $refreshTokenTtlDays]) }}</p>
                         </div>
                     </div>
                 @endif
@@ -131,7 +131,7 @@
 
                 <p class="notice">
                     {{ __('Permissions match your current account role and are limited by this read/write request.') }}
-                    {{ __('Confirmation grants every tool your current role allows within these scopes; role changes take effect on later uses.') }}
+                    {{ __('Confirmation snapshots every tool your current role allows within these scopes; later role reductions still apply, and newly allowed tools require a new authorization.') }}
                 </p>
 
                 <div class="actions">

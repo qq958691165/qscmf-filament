@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Quansitech\Cmf\Agent\OAuth\Models;
 
+use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
@@ -24,6 +26,13 @@ use Laravel\Sanctum\PersonalAccessToken;
  */
 final class OAuthToken extends Model
 {
+    /**
+     * Early upgrades could leave refresh_expires_at null on an already-issued
+     * refresh row. The historical policy was 30 days, so use creation time as
+     * the fallback instead of treating null as an unlimited lifetime.
+     */
+    public const LEGACY_REFRESH_TTL_DAYS = 30;
+
     protected $table = 'cmf_agent_oauth_tokens';
 
     protected $guarded = [];
@@ -50,5 +59,50 @@ final class OAuthToken extends Model
     public function isRevoked(): bool
     {
         return $this->revoked_at !== null;
+    }
+
+    public function effectiveRefreshExpiresAt(): ?CarbonInterface
+    {
+        if ($this->refresh_token_hash === null) {
+            return null;
+        }
+
+        if ($this->refresh_expires_at !== null) {
+            return $this->refresh_expires_at;
+        }
+
+        if ($this->created_at === null) {
+            return now()->subSecond();
+        }
+
+        return $this->created_at->copy()->addDays(self::LEGACY_REFRESH_TTL_DAYS);
+    }
+
+    /**
+     * @param  Builder<OAuthToken>  $query
+     * @return Builder<OAuthToken>
+     */
+    public function scopeWhereRefreshUsable(Builder $query): Builder
+    {
+        $now = now();
+        $legacyCutoff = $now->copy()->subDays(self::LEGACY_REFRESH_TTL_DAYS);
+
+        return $query
+            ->whereNull('revoked_at')
+            ->whereNotNull('refresh_token_hash')
+            ->where(function (Builder $expiry) use ($now, $legacyCutoff): void {
+                $expiry
+                    ->where(function (Builder $explicit) use ($now): void {
+                        $explicit
+                            ->whereNotNull('refresh_expires_at')
+                            ->where('refresh_expires_at', '>', $now);
+                    })
+                    ->orWhere(function (Builder $legacy) use ($legacyCutoff): void {
+                        $legacy
+                            ->whereNull('refresh_expires_at')
+                            ->whereNotNull('created_at')
+                            ->where('created_at', '>', $legacyCutoff);
+                    });
+            });
     }
 }

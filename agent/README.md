@@ -275,15 +275,15 @@ DB::transaction(function () use ($actor, $id, $newTitle, $oldTitle) {
 
 配置开启后，外部客户端使用 OAuth 授权码 + PKCE（S256）流程：从 `/agent-connect` 或面板 Agent setup 复制 MCP 地址/命令，让客户端发现 OAuth 元数据并发起授权。登录后的同意页显著显示当前账号的姓名和邮箱（字段缺失时安全回退），列出本次请求的 read/write 范围；页面不再逐工具勾选，只保留一次“同意授权”或“拒绝”。
 
-同意后签发的是“当前账号角色允许且属于本次 scope”的工具集合：空 tools 列表表示该角色在本次 scope 内的全部工具，角色之后增删权限会在后续调用时实时生效。只请求 read 时只能使用只读工具，只请求 write 时只能使用写工具，同时请求二者才会同时开放两类。服务端会把同意页对应的 scope 绑定到本次授权请求，提交时不能借修改 POST 扩大客户端请求的范围。
+同意时会把“当前账号角色允许且属于本次 scope”的工具名快照写入授权码和令牌，并为每个工具签发对应的 `tool:{name}` 能力。之后新注册的工具，或角色后来才允许的工具，不会进入既有授权；角色收紧后即使工具仍在快照中，每次 MCP 调用也会再次检查角色并拒绝。若确认时没有可用工具，授权仍保持显式空工具快照，不会退化成“以后允许全部工具”。只请求 read 时快照只读工具，只请求 write 时快照写工具，同时请求二者才会包含两类。服务端会把同意页对应的 scope 绑定到本次授权请求，提交时不能借修改 POST 扩大客户端请求的范围。
 
-Access token 默认 60 分钟。只有请求 `offline_access` 才签发 refresh token，默认有效期 1 天；支持 refresh token 的客户端必须保存每次轮换后的新值，不得复用旧 refresh token。
+Access token 默认 60 分钟。只有请求 `offline_access` 且 `oauth.refresh_token=true` 时才签发 refresh token，默认有效期 1 天；同意页也只在这种实际可签发的情况下展示离线访问承诺。旧授权在轮换前保持原有 `refresh_expires_at`，每次实际签发新 refresh token 时才按当时的 `refresh_token_ttl_days` 计算。历史 `refresh_expires_at=null` 按旧 30 天策略从该行 `created_at` 推算，迁移会回填；null 不表示永不过期。支持 refresh token 的客户端必须保存每次轮换后的新值，不得复用旧 refresh token。
 
 默认 MCP 端点是 `POST /mcp`，OAuth 路由前缀是 `/oauth`，可用配置修改。`/admin/agent-access` 手动令牌页已移除，旧路由/快照有恒拒保护，没有配置可恢复。`Manage:AgentToken` 仍用于 OAuth 授权与 MCP 调用，不是恢复旧页面的权限。
 
 授权令牌使用 Sanctum，能力包括 `read` / `write` 与 `tool:{name}`。将 Bearer token 交由 OAuth 客户端管理，不要把真实令牌粘贴进共享文档。`/mcp` 每次调用仍检查令牌持有人、面板及 `Manage:AgentToken`，拒绝通配 `*` 令牌和仅网页登录会话。`read` 与 `write` 是相互独立的能力：只读工具要求 `read`，写工具要求 `write`，`write` 不再隐含 `read`，同时具备才可各自调用；工具仍受令牌范围和业务 Policy 约束。外部 MCP 写工具没有聊天中的逐次人工批准弹窗，应只授权必要工具。
 
-登录后的 `/admin/agent-guide` 在共享说明正文下展示“已授权客户端”。列表只包含当前 user_type + user_id 下、未撤销且仍有有效 access token 或 refresh token 的链；一条 OAuthChain 一行，按授权时间倒序，显示客户端名称、实际回调域名和 OAuthChain.created_at。列表中不展示 token、secret 或完整 chain_id。确认撤销后会复用整链撤销服务，令全部轮换 token 和底层 PAT 失效并记录 `revoke_ui` 事件；重复撤销是幂等的，跨用户或伪造记录不会影响其他授权。
+登录后的 `/admin/agent-guide` 在共享说明正文下展示“已授权客户端”。列表只包含当前 user_type + user_id 严格匹配、未撤销且仍有有效 access token 或 refresh token 的链；一条 OAuthChain 一行，按授权时间倒序，显示客户端名称、实际回调域名和 OAuthChain.created_at。列表中不展示 token、secret 或完整 chain_id。MySQL 的 `user_type` 使用 `utf8mb4_bin`，运行时 owner 查询也使用二进制比较，避免同一数字 ID 的大小写 morph type 互相命中。确认撤销后按本地链行 ID 和 owner 锁定目标链，令全部轮换 token 和底层 PAT 失效；只有赢得 active→revoked 状态迁移的请求记录一次可定位的 `revoke_ui` 事件，重复点击幂等，跨用户或伪造记录不会影响其他授权。
 
 公开 `/agent-connect` 不显示账号、授权列表或其他授权数据。`oauth.enabled=false` 只关闭新授权，已有授权仍可在 Agent setup 查看和撤销；OAuth 表尚未安装时，说明页主体仍正常渲染，并在授权区显示安全降级提示。
 

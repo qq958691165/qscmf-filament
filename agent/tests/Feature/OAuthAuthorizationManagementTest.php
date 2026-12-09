@@ -14,6 +14,7 @@ use Illuminate\Testing\TestResponse;
 use Laravel\Sanctum\PersonalAccessToken;
 use Laravel\Sanctum\SanctumServiceProvider;
 use Livewire\Livewire;
+use Packstub\Agents\Facades\Agents;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
@@ -22,6 +23,7 @@ use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\OAuth\Support\Pkce;
 use Quansitech\Cmf\Agent\Pages\AgentGuide;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\NewlyRegisteredReadTestTool;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\RegisteredTestTool;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\RoleGatedReadTestTool;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\WritingTestTool;
@@ -86,6 +88,7 @@ final class OAuthAuthorizationManagementTest extends TestCase
             ->assertSee(__('Write access'))
             ->assertSee(__('Offline access'))
             ->assertSee(__('Permissions match your current account role and are limited by this read/write request.'), false)
+            ->assertSee(__('Confirmation snapshots every tool your current role allows within these scopes; later role reductions still apply, and newly allowed tools require a new authorization.'), false)
             ->assertSee(__('Write access lets this client use write tools your role allows. It cannot use read-only tools unless read access is also requested.'), false)
             ->assertSee('name="decision" value="approve"', false)
             ->assertSee('name="decision" value="deny"', false)
@@ -133,8 +136,10 @@ final class OAuthAuthorizationManagementTest extends TestCase
     {
         [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read');
 
-        $this->assertSame([], $row->tools);
+        $this->assertSame(['registered_test_tool', 'role_gated_read_test_tool'], $row->tools);
         $this->assertContains('read', $row->abilities);
+        $this->assertContains('tool:registered_test_tool', $row->abilities);
+        $this->assertContains('tool:role_gated_read_test_tool', $row->abilities);
         $this->assertNotContains('write', $row->abilities);
 
         $this->mcp((string) $token->json('access_token'))->assertOk()
@@ -147,8 +152,9 @@ final class OAuthAuthorizationManagementTest extends TestCase
     {
         [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'write');
 
-        $this->assertSame([], $row->tools);
+        $this->assertSame(['writing_test_tool'], $row->tools);
         $this->assertContains('write', $row->abilities);
+        $this->assertContains('tool:writing_test_tool', $row->abilities);
         $this->assertNotContains('read', $row->abilities);
 
         $this->mcp((string) $token->json('access_token'))->assertOk()
@@ -161,7 +167,7 @@ final class OAuthAuthorizationManagementTest extends TestCase
     {
         [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read write');
 
-        $this->assertSame([], $row->tools);
+        $this->assertSame(['registered_test_tool', 'writing_test_tool', 'role_gated_read_test_tool'], $row->tools);
         $this->assertContains('read', $row->abilities);
         $this->assertContains('write', $row->abilities);
 
@@ -171,7 +177,7 @@ final class OAuthAuthorizationManagementTest extends TestCase
             ->assertJsonFragment(['name' => 'writing_test_tool']);
     }
 
-    public function test_role_changes_apply_to_an_existing_empty_tool_scope_grant(): void
+    public function test_role_tightening_applies_after_the_tool_snapshot(): void
     {
         [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read');
         $access = (string) $token->json('access_token');
@@ -184,6 +190,44 @@ final class OAuthAuthorizationManagementTest extends TestCase
 
         Gate::define('oauth.role.gated.read', static fn (): bool => false);
         $this->mcp($access)->assertOk()->assertJsonMissing(['name' => 'role_gated_read_test_tool']);
+    }
+
+    public function test_an_empty_tool_snapshot_stays_empty_when_the_role_later_allows_a_tool(): void
+    {
+        Agents::useTools([RoleGatedReadTestTool::class]);
+        Gate::define('oauth.role.gated.read', static fn (): bool => false);
+
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read');
+        $this->assertSame([], $row->tools);
+        $this->assertContains('tool:', $row->abilities);
+
+        Gate::define('oauth.role.gated.read', static fn (): bool => true);
+        $this->mcp((string) $token->json('access_token'))
+            ->assertOk()
+            ->assertJsonMissing(['name' => 'role_gated_read_test_tool']);
+    }
+
+    public function test_tool_snapshot_does_not_include_a_tool_registered_after_consent(): void
+    {
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read');
+        $access = (string) $token->json('access_token');
+
+        $this->assertSame(['registered_test_tool', 'role_gated_read_test_tool'], $row->tools);
+        $this->assertNotContains('tool:newly_registered_read_test_tool', $row->abilities);
+
+        config(['cmf-agent.tools' => [
+            RegisteredTestTool::class,
+            WritingTestTool::class,
+            RoleGatedReadTestTool::class,
+            NewlyRegisteredReadTestTool::class,
+        ]]);
+
+        $this->mcp($access)
+            ->assertOk()
+            ->assertJsonMissing(['name' => 'newly_registered_read_test_tool']);
+        $this->mcp($access, 'newly_registered_read_test_tool')
+            ->assertStatus(400)
+            ->assertJsonPath('error.message', 'Tool [newly_registered_read_test_tool] not found.');
     }
 
     public function test_default_refresh_ttl_is_one_day_and_access_ttl_stays_sixty_minutes(): void
@@ -207,6 +251,175 @@ final class OAuthAuthorizationManagementTest extends TestCase
         $this->assertNull($token->json('refresh_token'));
         $this->assertNull($row->refresh_token_hash);
         $this->assertNull($row->refresh_expires_at);
+    }
+
+    public function test_offline_access_prompt_and_refresh_issuance_are_absent_when_configuration_disables_refresh(): void
+    {
+        config(['cmf-agent.oauth.refresh_token' => false]);
+
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read offline_access');
+
+        $this->assertNull($token->json('refresh_token'));
+        $this->assertSame('read', $token->json('scope'));
+        $this->assertNull($row->refresh_token_hash);
+        $this->assertNull($row->refresh_expires_at);
+    }
+
+    public function test_consent_does_not_promise_offline_access_when_refresh_is_disabled(): void
+    {
+        config(['cmf-agent.oauth.refresh_token' => false]);
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertDontSee(__('Offline access'))
+            ->assertDontSee(__('This client can refresh access without asking you to sign in again for :days days, until the refresh token expires or you revoke access.', ['days' => 1]));
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read'))
+            ->assertOk()
+            ->assertDontSee(__('Offline access'))
+            ->assertDontSee(__('This client can refresh access without asking you to sign in again for :days days, until the refresh token expires or you revoke access.', ['days' => 1]));
+    }
+
+    public function test_consent_offline_promise_uses_the_actual_refresh_ttl(): void
+    {
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 3]);
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertSee(__('Offline access'))
+            ->assertSee(__('This client can refresh access without asking you to sign in again for :days days, until the refresh token expires or you revoke access.', ['days' => 3]));
+    }
+
+    public function test_consent_does_not_show_offline_access_when_it_was_not_requested(): void
+    {
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read'))
+            ->assertOk()
+            ->assertDontSee(__('Offline access'))
+            ->assertDontSee(__('This client can refresh access without asking you to sign in again for :days days, until the refresh token expires or you revoke access.', ['days' => 1]));
+    }
+
+    public function test_submit_cannot_add_offline_access_after_consent(): void
+    {
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk();
+        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read offline_access'))
+            ->assertRedirect();
+
+        $query = $this->queryParams($response);
+        $this->assertSame('invalid_scope', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthChain::query()->count());
+    }
+
+    public function test_refresh_rotation_preserves_the_existing_expiry_then_uses_the_current_ttl(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-09 10:00:00 UTC'));
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 2]);
+        $client = $this->registerClient();
+        $actor = $this->actor();
+        [$chain, $firstRow, $firstToken] = $this->grant($actor, $client, 'read offline_access');
+        $originalExpiry = $firstRow->refresh_expires_at?->copy();
+        $this->assertNotNull($originalExpiry);
+
+        $this->travelTo(Carbon::parse('2026-12-10 10:00:00 UTC'));
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 5]);
+        $this->actingAs($actor, 'web');
+        $this->refresh($client, (string) $firstToken->json('refresh_token'))->assertOk();
+
+        $firstRow->refresh();
+        $secondRow = OAuthToken::query()->where('chain_id', $chain->chain_id)->orderByDesc('id')->firstOrFail();
+        $this->assertTrue($firstRow->refresh_expires_at?->equalTo($originalExpiry));
+        $this->assertTrue($secondRow->refresh_expires_at?->equalTo(now()->addDays(5)));
+        $this->assertFalse($secondRow->refresh_expires_at?->equalTo($originalExpiry));
+    }
+
+    public function test_management_lists_a_legacy_null_refresh_expiry_chain_that_is_still_effective(): void
+    {
+        $actor = $this->actor();
+        [$chain, $row] = $this->grant($actor, $this->registerClient(), 'read offline_access');
+        $this->expireOnlyAccess($row);
+        OAuthToken::query()->whereKey($row->getKey())->update([
+            'refresh_expires_at' => null,
+            'created_at' => now()->subDay(),
+        ]);
+
+        $this->actingAs($actor, 'web');
+        $this->get('/admin/agent-guide')
+            ->assertOk()
+            ->assertSee('client.test')
+            ->assertSee($chain->created_at->format('Y-m-d H:i'));
+    }
+
+    public function test_management_hides_a_legacy_null_refresh_expiry_chain_after_the_legacy_ttl(): void
+    {
+        $actor = $this->actor();
+        [$chain, $row] = $this->grant($actor, $this->registerClient(), 'read offline_access');
+        $this->expireOnlyAccess($row);
+        OAuthToken::query()->whereKey($row->getKey())->update([
+            'refresh_expires_at' => null,
+            'created_at' => now()->subDays(31),
+        ]);
+
+        $this->actingAs($actor, 'web');
+        $this->get('/admin/agent-guide')
+            ->assertOk()
+            ->assertDontSee('client.test')
+            ->assertDontSee($chain->chain_id);
+    }
+
+    public function test_legacy_null_refresh_expiry_chain_can_rotate_and_is_upgraded_to_the_current_ttl(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-09 10:00:00 UTC'));
+        $actor = $this->actor();
+        $client = $this->registerClient();
+        [$chain, $row, $token] = $this->grant($actor, $client, 'read offline_access');
+        OAuthToken::query()->whereKey($row->getKey())->update([
+            'refresh_expires_at' => null,
+            'created_at' => now()->subDays(2),
+        ]);
+
+        $this->actingAs($actor, 'web');
+        $this->refresh($client, (string) $token->json('refresh_token'))->assertOk();
+
+        $rows = OAuthToken::query()->where('chain_id', $chain->chain_id)->orderBy('id')->get();
+        $this->assertCount(2, $rows);
+        $this->assertNull($rows[0]->refresh_expires_at);
+        $this->assertTrue($rows[1]->refresh_expires_at?->equalTo(now()->addDay()));
+    }
+
+    public function test_legacy_null_refresh_expiry_does_not_bypass_an_expired_or_revoked_chain(): void
+    {
+        $actor = $this->actor();
+        $client = $this->registerClient();
+        [$chain, $row, $token] = $this->grant($actor, $client, 'read offline_access');
+        OAuthToken::query()->whereKey($row->getKey())->update([
+            'refresh_expires_at' => null,
+            'created_at' => now()->subDays(31),
+        ]);
+
+        $this->actingAs($actor, 'web');
+        $this->refresh($client, (string) $token->json('refresh_token'))
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+
+        OAuthToken::query()->whereKey($row->getKey())->update(['created_at' => now()->subDay()]);
+        app(AuthorizationRevoker::class)->revokeChain($chain->chain_id);
+        $this->refresh($client, (string) $token->json('refresh_token'))
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
     }
 
     public function test_management_lists_only_current_users_active_chains_once_without_secrets(): void
@@ -352,6 +565,26 @@ final class OAuthAuthorizationManagementTest extends TestCase
 
         Livewire::test(AgentGuide::class)->call('revokeAuthorization', (int) $chain->getKey());
         $this->assertSame(1, DB::table('cmf_agent_oauth_events')->where('type', 'revoke_ui')->count());
+    }
+
+    public function test_revoke_returns_a_clear_idempotent_outcome_and_audits_the_target_chain(): void
+    {
+        $actor = $this->actor();
+        [$chain] = $this->grant($actor, $this->registerClient(), 'read offline_access');
+        $this->actingAs($actor, 'web');
+        $guide = Livewire::test(AgentGuide::class);
+
+        $this->assertTrue($guide->instance()->revokeAuthorization((int) $chain->getKey()));
+        $guide->assertNotified(__('Authorization revoked'));
+        $this->assertFalse($guide->instance()->revokeAuthorization((int) $chain->getKey()));
+        $guide->assertNotified(__('Authorization is already revoked'));
+        $this->assertFalse($guide->instance()->revokeAuthorization(999999));
+        $guide->assertNotified(__('Authorization not found'));
+
+        $event = DB::table('cmf_agent_oauth_events')->where('type', 'revoke_ui')->sole();
+        $meta = json_decode((string) $event->meta, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame((int) $chain->getKey(), $meta['chain_row_id'] ?? null);
+        $this->assertSame($chain->chain_id, $meta['chain_id'] ?? null);
     }
 
     public function test_cross_user_and_forged_revocations_have_no_effect(): void
@@ -547,7 +780,13 @@ final class OAuthAuthorizationManagementTest extends TestCase
         ]);
     }
 
-    private function mcp(string $token): TestResponse
+    private function expireOnlyAccess(OAuthToken $row): void
+    {
+        OAuthToken::query()->whereKey($row->getKey())->update(['expires_at' => now()->subMinute()]);
+        PersonalAccessToken::query()->whereKey($row->access_token_id)->update(['expires_at' => now()->subMinute()]);
+    }
+
+    private function mcp(string $token, ?string $tool = null): TestResponse
     {
         $this->app['auth']->forgetGuards();
         $this->flushSession();
@@ -555,8 +794,11 @@ final class OAuthAuthorizationManagementTest extends TestCase
         return $this->postJson('/mcp', [
             'jsonrpc' => '2.0',
             'id' => 1,
-            'method' => 'tools/list',
-            'params' => [],
+            'method' => $tool === null ? 'tools/list' : 'tools/call',
+            'params' => $tool === null ? [] : [
+                'name' => $tool,
+                'arguments' => (object) [],
+            ],
         ], [
             'Accept' => 'application/json, text/event-stream',
             'Authorization' => 'Bearer '.$token,
