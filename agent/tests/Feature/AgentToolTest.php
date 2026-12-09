@@ -129,16 +129,18 @@ final class AgentToolTest extends TestCase
         $this->postJson('/mcp')->assertNotFound();
     }
 
-    public function test_token_page_requires_a_user_model_that_can_mint_tokens(): void
+    public function test_manual_token_page_is_unreachable_for_every_user_model(): void
     {
         Gate::define(AgentPlugin::MANAGE_TOKENS, static fn (): bool => true);
         $this->actingAs(new User, 'web');
         config(['cmf-agent.enable_packstub_mcp' => true, 'packstub-agents.mcp.enabled' => true]);
 
+        // The page is removed, so not even a user model that can mint tokens gets in — the shared
+        // ability is pinned to the always-denied MANUAL_TOKEN_PAGE.
         $this->assertFalse(AgentAccess::canAccess());
 
         $this->actingAs(new TestUser, 'web');
-        $this->assertTrue(AgentAccess::canAccess());
+        $this->assertFalse(AgentAccess::canAccess());
     }
 
     public function test_agent_plugin_registers_packstub_agents_on_admin_panel(): void

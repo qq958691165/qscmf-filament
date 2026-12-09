@@ -98,7 +98,7 @@ final class ProtectedAgentTool extends AgentTool
     {
         $tool = $this->tool();
 
-        return self::supports($tool::class) && $tool->eligibleForRegistration();
+        return self::supports($tool::class) && $this->tokenRefusal() === null && $tool->eligibleForRegistration();
     }
 
     public function isReadOnly(): bool
@@ -121,8 +121,23 @@ final class ProtectedAgentTool extends AgentTool
         return $this->tool();
     }
 
+    public function tokenRefusal(): ?string
+    {
+        $token = self::accessToken();
+
+        if ($this->isReadOnly() && $token !== null && ! $token->can('read')) {
+            return '该访问令牌没有 read 权限，不能调用只读工具。';
+        }
+
+        return $this->tool()->tokenRefusal();
+    }
+
     protected function callRefusal(): ?array
     {
+        if (($refusal = $this->tokenRefusal()) !== null) {
+            return [$refusal, 'token'];
+        }
+
         return self::usesStandardHandler($this->tool()::class) ? $this->tool()->callRefusal() : ['工具不可用。', 'role'];
     }
 

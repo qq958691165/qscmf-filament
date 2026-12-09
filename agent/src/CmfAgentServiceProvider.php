@@ -4,19 +4,33 @@ declare(strict_types=1);
 
 namespace Quansitech\Cmf\Agent;
 
+use Filament\Facades\Filament;
+use Filament\Support\Facades\FilamentView;
+use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Contracts\View\View;
 use Illuminate\Foundation\Exceptions\Handler;
+use Illuminate\Http\Request;
 use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Mcp\Server\Middleware\AddWwwAuthenticateHeader;
+use Laravel\Sanctum\PersonalAccessToken;
 use Packstub\Agents\Http\Middleware\AuthenticateAgent;
 use Packstub\Agents\Jobs\RunAgentTurn;
 use Packstub\Agents\Mcp\AgentServer;
 use Packstub\Agents\Support\AgentToolLog;
 use Packstub\Agents\Support\AgentTurns;
+use Packstub\FilamentAgents\ChatRenderHook;
 use Packstub\FilamentAgents\Pages\AgentAccess;
+use Packstub\FilamentAgents\Pages\Chat;
 use PDOException;
 use Quansitech\Cmf\Agent\Http\AuthorizeMcpAccess;
+use Quansitech\Cmf\Agent\OAuth\ClientCredentials;
+use Quansitech\Cmf\Agent\OAuth\Http\Middleware\AdvertiseOAuthChallenge;
+use Quansitech\Cmf\Agent\Support\DefaultSpendingLimits;
 use Quansitech\Cmf\Agent\Support\ProtectServerTools;
 use Quansitech\Cmf\Agent\Support\SafeAgentToolLog;
 use Quansitech\Cmf\Agent\Support\SafeAgentTurns;
@@ -44,6 +58,21 @@ final class CmfAgentServiceProvider extends ServiceProvider
 
         $this->app->afterResolving(AgentServer::class, ProtectServerTools::apply(...));
 
+        // Point the MCP 401 at our own protected-resource metadata, whose nested path
+        // follows the MCP resource path. Cleared when OAuth is off so the default
+        // generic Bearer hint is used instead.
+        AddWwwAuthenticateHeader::resolveResourceMetadataUrlUsing(
+            static function (Request $request): ?string {
+                // Decide at request time so the hint follows the live config, not the
+                // value that happened to be set while the provider was registering.
+                if (! (bool) config('cmf-agent.oauth.enabled', false)) {
+                    return null;
+                }
+
+                return url('/.well-known/oauth-protected-resource/'.trim($request->path(), '/'));
+            },
+        );
+
         // Packstub 自带 /mcp 端点；由宿主按需开启。
         $this->app->booting(function (): void {
             $this->app->scoped(AgentToolLog::class, SafeAgentToolLog::class);
@@ -56,24 +85,110 @@ final class CmfAgentServiceProvider extends ServiceProvider
             }
 
             $middleware = config('packstub-agents.mcp.middleware', []);
-            config(['packstub-agents.mcp.middleware' => array_values(array_unique([...$middleware, AuthorizeMcpAccess::class]))]);
+
+            // The OAuth challenge hint must wrap the WHOLE chain, including the
+            // auth:sanctum / AuthenticateAgent steps that reject the request before the
+            // authorization gate is reached, so it is prepended rather than appended.
+            $middleware = (bool) config('cmf-agent.oauth.enabled', false)
+                ? [AdvertiseOAuthChallenge::class, ...$middleware, AuthorizeMcpAccess::class]
+                : [...$middleware, AuthorizeMcpAccess::class];
+
+            config(['packstub-agents.mcp.middleware' => array_values(array_unique($middleware))]);
         });
     }
 
     public function boot(): void
     {
+        $this->applyDefaultSpendingLimits();
+
+        $this->loadViewsFrom(__DIR__.'/../resources/views', 'cmf-agent');
+        $this->registerChatPrestartHook();
+        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+
+        // Registered at boot so the cache / rate-limiter services are already bound;
+        // doing it in register() can run before the cache store exists (testbench).
+        $this->registerOAuthRateLimiters();
+
         $this->callAfterResolving(ExceptionHandler::class, static function (ExceptionHandler $handler): void {
             if ($handler instanceof Handler) {
                 $handler->reportable(self::reportAgentDatabaseFailure(...));
             }
         });
 
-        // Cached routes can predate the authorization middleware or the current MCP settings.
+        // A backing Sanctum token being deleted directly (agent access page, manual
+        // or programmatic single delete) must end the OAuth grant it backs, so the
+        // refresh chain cannot resurrect it. Registered on `deleted`, i.e. only after
+        // the model delete has actually succeeded: if a later `deleting` listener
+        // returns false or throws, the original PAT is NOT deleted and this listener
+        // never runs — so we can no longer revoke the chain while leaving the PAT
+        // alive behind a removed grant (review 6223049531 item 1).
+        //
+        // Internal chain revocation / rotation deletes PATs through the model too,
+        // but sets AuthorizationRevoker's re-entrancy guard so this listener (and only
+        // this listener) is skipped; host observers and audit events still fire.
+        //
+        // The revoker is chain-aware and takes the same locks as refresh/replay. A
+        // mass/quiet delete bypasses model events, so refresh() independently verifies
+        // the backing PAT still exists — that covers the batch case this listener
+        // cannot observe.
+        //
+        // Only a host that never installed the OAuth tables is tolerated (tokens must
+        // still be deletable there). Every other failure — connection, permissions, a
+        // broken linkage write — is logged and rethrown so the caller learns the grant
+        // could not be revoked (the PAT itself is already gone at this point).
+        PersonalAccessToken::deleting(static function (PersonalAccessToken $token): void {
+            if (\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::suppressesDeletingListener($token)) {
+                return;
+            }
+
+            try {
+                app(\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class)->prelockForDeletingPat($token);
+            } catch (\Illuminate\Database\QueryException $exception) {
+                if (! self::oauthSchemaMissing($exception)) {
+                    throw $exception;
+                }
+            }
+        });
+
+        PersonalAccessToken::deleted(static function (PersonalAccessToken $token): void {
+            if (\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::suppressesDeletingListener($token)) {
+                return;
+            }
+
+            try {
+                app(\Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker::class)->revokeChainForDeletedPat($token);
+            } catch (\Illuminate\Database\QueryException $exception) {
+                if (self::oauthSchemaMissing($exception)) {
+                    return;
+                }
+
+                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败。', ['exception_type' => $exception::class]);
+
+                throw $exception;
+            } catch (Throwable $exception) {
+                Log::error('CMF Agent: 撤销令牌对应的 OAuth 授权失败。', ['exception_type' => $exception::class]);
+
+                throw $exception;
+            }
+        });
+
+        // Cached routes can predate the authorization middleware or the current settings.
         $this->app['events']->listen(RouteMatched::class, static function (RouteMatched $event): void {
-            if ($event->route->getActionName() === AgentAccess::class) {
-                abort_unless(AgentPlugin::tokenPageEnabled(), 404);
+            $name = (string) $event->route->getName();
+
+            // An OAuth route can survive in a cached route table after the feature is
+            // switched off; refuse it at the request entry point instead.
+            if (str_starts_with($name, 'cmf-agent.oauth.')) {
+                abort_unless((bool) config('cmf-agent.oauth.enabled', false) && (bool) config('cmf-agent.enable_packstub_mcp', false) && (bool) config('packstub-agents.mcp.enabled', true), 404);
 
                 return;
+            }
+
+            if ($event->route->getActionName() === AgentAccess::class) {
+                // The manual token page is gone for good and has no re-enable switch: a route left
+                // behind by a cached route table, an old link or a bookmark is refused outright.
+                // OAuth routes are checked in the branch above and are unaffected.
+                abort(404);
             }
 
             if (! $event->request->isMethod('POST')) {
@@ -91,9 +206,125 @@ final class CmfAgentServiceProvider extends ServiceProvider
             abort_unless(in_array(AuthorizeMcpAccess::class, $middleware, true), 503);
         });
 
+        if ((bool) config('cmf-agent.oauth.enabled', false) && (bool) config('cmf-agent.enable_packstub_mcp', false) && (bool) config('packstub-agents.mcp.enabled', true)) {
+            $this->loadRoutesFrom(__DIR__.'/../routes/oauth.php');
+        }
+
+        // 公开接入说明页始终注册：四个开关任一关闭时页面自己显示维护态（仍返回 200），
+        // 链接可以长期转发，开关打开后刷新即可用。
+        $this->loadRoutesFrom(__DIR__.'/../routes/connect.php');
+
         $this->publishes([
             __DIR__.'/../config/cmf-agent.php' => config_path('cmf-agent.php'),
         ], 'cmf-agent-config');
+
+        $this->publishes([
+            __DIR__.'/../database/migrations' => database_path('migrations'),
+        ], 'cmf-agent-migrations');
+    }
+
+    /**
+     * 模块级覆盖 AI 花费默认值为不限制；env 明确配置时仍按 env 生效。
+     */
+    private function applyDefaultSpendingLimits(): void
+    {
+        config([
+            'packstub-agents.limits' => DefaultSpendingLimits::apply(
+                (array) config('packstub-agents.limits', []),
+                (array) config('cmf-agent.spend_limits', []),
+            ),
+        ]);
+    }
+
+    /**
+     * 把首轮流式引导脚本挂到聊天页 composer.tools 槽位：脚本在首条消息发送前先请求
+     * prestart 端点建会话，拿到 poll/stream 后启动轮询，发送期间即可由 /turn 触发 /stream。
+     * 仅当当前面板确有该命名路由时才输出 URL，避免在未启用聊天的面板上渲染多余脚本。
+     */
+    private function registerChatPrestartHook(): void
+    {
+        FilamentView::registerRenderHook(
+            ChatRenderHook::COMPOSER_TOOLS_BEFORE,
+            static function (): View {
+                $url = '';
+
+                try {
+                    $panel = Filament::getCurrentPanel();
+
+                    if ($panel !== null) {
+                        $routeName = 'filament.'.$panel->getId().'.packstub-agents.prestart';
+
+                        if (Route::has($routeName)) {
+                            $url = $panel->route('packstub-agents.prestart');
+                        }
+                    }
+                } catch (Throwable) {
+                    $url = '';
+                }
+
+                return view('cmf-agent::chat.prestart', ['prestartUrl' => $url]);
+            },
+            scopes: Chat::class,
+        );
+    }
+
+    private function registerOAuthRateLimiters(): void
+    {
+        // Token and revocation are keyed per IP + client so many clients behind one
+        // address do not starve each other, while a single client cannot brute force.
+        RateLimiter::for('cmf-agent-oauth-token', fn (Request $request): Limit => $this->oauthLimit($request, 'token', '60,1'));
+        RateLimiter::for('cmf-agent-oauth-revoke', fn (Request $request): Limit => $this->oauthLimit($request, 'revoke', '60,1'));
+    }
+
+    private function oauthLimit(Request $request, string $key, string $default): Limit
+    {
+        $limits = (array) config('cmf-agent.oauth.rate_limits', []);
+        $parts = array_map('trim', explode(',', (string) ($limits[$key] ?? $default)));
+        $max = max(1, (int) ($parts[0] ?? 60));
+        $decayMinutes = max(1, (int) ($parts[1] ?? 1));
+
+        // Limit's constructor is ($key, $maxAttempts, $decaySeconds); using the named
+        // constructor avoids passing the attempt count into the key slot (which would
+        // silently fall back to the default 60 attempts).
+        return Limit::perMinute($max, $decayMinutes)->by($this->requestClientKey($request));
+    }
+
+    private function requestClientKey(Request $request): string
+    {
+        // Same resolution the authenticator uses (Basic first), so a client cannot
+        // authenticate as one id while being rate limited under a different one.
+        return $request->ip().'|'.ClientCredentials::from($request)['id'];
+    }
+
+    /**
+     * True only when the OAuth tables this listener touches are genuinely absent, so
+     * a host that never installed the package can still delete its tokens. Any other
+     * database failure (connection, permissions, broken write) must propagate.
+     */
+    private static function oauthSchemaMissing(\Illuminate\Database\QueryException $exception): bool
+    {
+        if ((bool) config('cmf-agent.oauth.enabled', false)) {
+            return false;
+        }
+
+        $message = strtolower($exception->getMessage());
+
+        foreach (['cmf_agent_oauth_tokens', 'cmf_agent_oauth_chains'] as $table) {
+            if (str_contains($message, $table) && (
+                str_contains($message, "doesn't exist")
+                || str_contains($message, 'no such table')
+                || str_contains($message, 'unknown table')
+                || str_contains($message, 'base table or view not found')
+                || str_contains($message, 'undefined table')
+            )) {
+                return true;
+            }
+        }
+
+        $state = (string) ($exception->errorInfo[0] ?? $exception->getCode());
+
+        // MySQL 42S02 (unknown table) / PostgreSQL 42P01 (undefined_table).
+        return in_array($state, ['42S02', '42P01'], true);
     }
 
     private static function reportAgentDatabaseFailure(Throwable $exception): ?bool

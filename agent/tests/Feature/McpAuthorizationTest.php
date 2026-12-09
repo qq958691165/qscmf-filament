@@ -49,6 +49,7 @@ final class McpAuthorizationTest extends TestCase
         $app['config']->set('cmf-agent.tools', [RegisteredTestTool::class, FailingTestTool::class, WritingTestTool::class]);
         $app['config']->set('packstub-agents.mcp.enabled', true);
         $app['config']->set('packstub-agents.tool_log.enabled', true);
+
     }
 
     protected function defineDatabaseMigrations(): void
@@ -88,8 +89,14 @@ final class McpAuthorizationTest extends TestCase
 
         $this->mcp($readToken)->assertOk()->assertJsonPath('result.tools.0.name', 'registered_test_tool')->assertJsonCount(2, 'result.tools')->assertJsonPath('result.tools.1.name', 'search-knowledge-base');
         $this->mcp($readToken, 'failing_test_tool')->assertStatus(400)->assertJsonPath('error.message', 'Tool [failing_test_tool] not found.');
-        $this->mcp($scopedToken, 'registered_test_tool')->assertOk()->assertJsonPath('result.isError', false);
+        // read 与 write 独立：write-only 令牌看不到、也调不到只读工具。
+        $this->mcp($scopedToken, 'registered_test_tool')->assertStatus(400);
         $this->mcp($scopedToken, 'failing_test_tool')->assertStatus(400);
+        // read-only 令牌不能调用写工具。
+        $this->mcp($readToken, 'writing_test_tool')->assertStatus(400);
+        // 同时具备 read+write 的令牌可按各自权限调用只读工具。
+        $bothToken = $actor->createToken('Both', ['read', 'write', 'tool:registered_test_tool'])->plainTextToken;
+        $this->mcp($bothToken, 'registered_test_tool')->assertOk()->assertJsonPath('result.isError', false);
     }
 
     public function test_mcp_middleware_rejects_unsupported_panel_and_stale_route(): void
@@ -122,15 +129,27 @@ final class McpAuthorizationTest extends TestCase
         $this->assertSame(['工具执行失败。', '工具执行失败。'], AgentToolCall::query()->where('tool', 'failing_test_tool')->pluck('error')->all());
     }
 
-    public function test_hidden_token_page_is_denied_even_when_its_route_still_exists(): void
+    public function test_manual_token_page_is_never_registered_and_its_route_is_refused(): void
     {
         $actor = $this->actor();
         $token = $actor->createToken('Read', ['read'])->plainTextToken;
         $this->actingAs($actor, 'web');
 
-        $this->assertTrue(AgentAccess::canAccess());
-        $this->assertTrue(Route::has('filament.admin.pages.agent-access'));
+        // The manual token page is gone for good: only the Agent 接入 guide page is registered,
+        // and no config value brings the hand-minted token table back.
+        $this->assertFalse(Route::has('filament.admin.pages.agent-access'));
+        $this->assertTrue(Route::has('filament.admin.pages.agent-guide'));
+        $this->assertFalse(AgentAccess::canAccess());
+
+        // Neither a cached route nor the token system master switch revives it.
+        $this->get('/admin/agent-access')->assertNotFound();
+
         config(['cmf-agent.agent_access' => false]);
+        $this->assertFalse(AgentAccess::canAccess());
+        $this->get('/admin/agent-access')->assertNotFound();
+        $this->mcp($token)->assertOk();
+
+        config(['cmf-agent.agent_access' => true]);
         $this->assertFalse(AgentAccess::canAccess());
         $this->get('/admin/agent-access')->assertNotFound();
         $this->mcp($token)->assertOk();
@@ -305,6 +324,47 @@ final class McpAuthorizationTest extends TestCase
             'email' => 'actor@example.test',
             'password' => 'test-only',
             'abilities' => ['manage_agent_tokens'],
+        ]);
+    }
+
+    public function test_read_scope_covers_actual_registered_resources_and_prompts(): void
+    {
+        $actor = $this->actor();
+        $writeOnly = $actor->createToken('Write only', ['write'])->plainTextToken;
+        $readOnly = $actor->createToken('Read only', ['read'])->plainTextToken;
+
+        foreach ([
+            'resources/list' => 'resources',
+            'resources/templates/list' => 'resourceTemplates',
+            'prompts/list' => 'prompts',
+        ] as $method => $key) {
+            $this->mcpMethod($writeOnly, $method)->assertOk()->assertJsonPath('result.'.$key, []);
+        }
+
+        $prompts = $this->mcpMethod($readOnly, 'prompts/list')->assertOk()->json('result.prompts');
+        $this->assertNotEmpty($prompts, 'AgentServer 实际注册的 prompts 必须可见');
+        $promptName = (string) $prompts[0]['name'];
+        $this->mcpMethod($writeOnly, 'prompts/get', ['name' => $promptName])->assertStatus(400);
+        $this->mcpMethod($readOnly, 'prompts/get', ['name' => $promptName])->assertOk();
+
+        // The stock method is wrapped even when this fixture registers no app resource.
+        $this->mcpMethod($readOnly, 'resources/list')->assertOk();
+        $this->mcpMethod($writeOnly, 'resources/read', ['uri' => 'cmf-agent://missing'])->assertStatus(400);
+        $this->mcpMethod($readOnly, 'resources/read', ['uri' => 'cmf-agent://missing'])->assertStatus(400);
+    }
+
+    private function mcpMethod(?string $token, string $method, array $params = []): TestResponse
+    {
+        $this->app['auth']->forgetGuards();
+
+        return $this->postJson('/mcp', [
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => $method,
+            'params' => (object) $params,
+        ], [
+            'Authorization' => 'Bearer '.$token,
+            'Accept' => 'application/json, text/event-stream',
         ]);
     }
 

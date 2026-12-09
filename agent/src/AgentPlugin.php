@@ -13,6 +13,8 @@ use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Packstub\Agents\Facades\Agents;
 use Packstub\FilamentAgents\AgentsPlugin;
+use Quansitech\Cmf\Agent\Pages\AgentGuide;
+use Quansitech\Cmf\Agent\ResourceTools\ResourceToolRegistry;
 use Quansitech\Cmf\Agent\Support\DiscoveredAgentTools;
 use Throwable;
 
@@ -27,6 +29,17 @@ final class AgentPlugin implements Plugin
     public const ID = 'cmf-agent';
 
     public const MANAGE_TOKENS = 'Manage:AgentToken';
+
+    /**
+     * 已移除的手动令牌页专用 ability（保留常量仅作恒假的兜底钉子）。
+     *
+     * 手动令牌页（vendor Agent access）不再注册到面板，也不提供任何恢复开关；本 ability
+     * 永远拒绝，并被钉成共享 ability，让残留的旧路由 / 旧 Livewire 快照都拿不到权限——
+     * vendor 的 Agents::allows(null) 会无条件放行，必须有这样一个恒假 ability 顶住空档。
+     *
+     * OAuth consent 仍直接检查 MANAGE_TOKENS，与本 ability 无关，不要混用。
+     */
+    public const MANUAL_TOKEN_PAGE = 'Manage:AgentToken:Manual';
 
     public static function make(): static
     {
@@ -47,22 +60,89 @@ final class AgentPlugin implements Plugin
         $panel->plugin(AgentsPlugin::make()
             ->name(config('cmf-agent.name'))
             ->agent(Assistant::class)
-            ->tools(self::toolClasses())
+            // 注册发生在面板资源 discover 之前（plugins 先于 discoverResources），
+            // 此时按白名单预生成工具类进入工具表；最终可见性由 shouldRegister() 的面板成员校验兜底。
+            ->tools(self::toolClasses($panel, allowUndiscoveredPanel: true))
             ->chat(driver: config('cmf-agent.driver'))
             ->authorizeUsing(static function (string $ability): bool {
                 $actor = Filament::auth()->user();
 
-                return $actor instanceof Authenticatable
-                    && ($ability !== self::MANAGE_TOKENS || (self::tokenPageEnabled() && method_exists($actor, 'createToken')))
-                    && Gate::forUser($actor)->allows($ability);
-            })
-            ->agentAccess(self::tokenPageEnabled(), ability: self::MANAGE_TOKENS));
+                if (! $actor instanceof Authenticatable) {
+                    return false;
+                }
 
-        if (! self::tokenPageEnabled()) {
-            // Packstub leaves the shared ability unset when it does not register the page.
-            // Its authorization must still reject cached routes and existing Livewire components.
-            Agents::agentAccess(self::MANAGE_TOKENS, null);
+                // 手动令牌页已移除：该 ability 恒拒，即使持有 Manage:AgentToken。
+                if ($ability === self::MANUAL_TOKEN_PAGE) {
+                    return false;
+                }
+
+                if ($ability === self::MANAGE_TOKENS
+                    && ! (self::tokenPageEnabled() && method_exists($actor, 'createToken'))) {
+                    return false;
+                }
+
+                return self::actorMay($actor, $ability);
+            })
+            // 手动令牌页不再注册（也没有恢复开关）：手造个人令牌的入口一律不下发。
+            ->agentAccess(false));
+
+        // Agent 接入说明页：面板可见即可访问（纯静态说明），不挂 Manage:AgentToken 门槛。
+        // 本页是面板唯一的对外接入入口，不提供任何造令牌 UI。
+        $panel->pages([AgentGuide::class]);
+
+        // 首轮流式辅助端点：sync 驱动下，前端在第一条消息发送前先建会话，拿到该会话的
+        // poll / stream 地址，从而复用「后续轮次」已可用的并行轮询 + EventSource 流式路径。
+        // 注册在面板的 authenticatedTenantRoutes 组内，与 packstub 的 chat 端点同组同鉴权。
+        $panel->authenticatedTenantRoutes(static function (): void {
+            require __DIR__.'/../routes/prestart.php';
+        });
+
+        // Packstub 不注册手动令牌页时会把共享 ability 留空，而 Agents::allows(null) 无条件放行，
+        // 残留的旧 Livewire 组件就会对任何面板用户可用。这里无条件把共享 ability 钉在恒拒的
+        // MANUAL_TOKEN_PAGE 上，缓存路由与旧快照都拿不到权限。OAuth consent 直接检查
+        // MANAGE_TOKENS，不受此 pin 影响。
+        Agents::agentAccess(self::MANUAL_TOKEN_PAGE, null);
+
+        // 阻断3：面板资源 discover 完成后（boot 阶段），按“严格交集”重设工具清单。
+        // 注册期面板资源尚不可见，只能按白名单早绑定；这里在资源就绪后收敛一次，
+        // 保证聊天/后台页面的工具清单与面板实际资源一致，且同名候选不再让面板内工具被挤掉。
+        $panel->bootUsing(static function (Panel $booted): void {
+            if (! self::supportsPanel($booted)) {
+                return;
+            }
+
+            try {
+                Agents::useTools(self::toolClasses($booted));
+            } catch (Throwable $exception) {
+                Log::warning('CMF 面板启动时重设工具清单失败，已保留注册期清单。', [
+                    'exception_type' => $exception::class,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * 令牌体系总开关是否打开（agent_access + 两个 MCP 开关）。
+     *
+     * 名字沿用旧称：OAuth 授权端点与 consent 页用它做 404 兜底，Agent 接入说明页也用它
+     * 决定是否显示接入步骤。手动令牌页本身已移除，与本方法无关。
+     */
+    /**
+     * 判定一个 actor 是否拥有工具所需的粗粒度 ability。
+     *
+     * read/write 是能力位（宿主常不定义对应 Gate）：宿主未显式定义时，已认证 actor 视为可过，
+     * 真正把关仍由令牌 ability、每资源 create/update/viewAny/view Gate、逐工具 tool:{name} 授权承担。
+     * 宿主显式定义了对应 Gate 时，必须以宿主结果为准。
+     */
+    private static function actorMay(Authenticatable $actor, string $ability): bool
+    {
+        $gate = Gate::forUser($actor);
+
+        if (in_array($ability, ['read', 'write'], true) && ! $gate->has($ability)) {
+            return true;
         }
+
+        return $gate->allows($ability);
     }
 
     public static function tokenPageEnabled(): bool
@@ -75,14 +155,19 @@ final class AgentPlugin implements Plugin
     public function boot(Panel $panel): void {}
 
     /**
-     * 其它 Composer 包通过 extra.cmf-agent.tools 声明的工具 + 配置 tools。
+     * 合并三路工具来源：
+     *   1. 宿主 config('cmf-agent.tools') 显式配置的工具；
+     *   2. 其它 Composer 包通过 extra.cmf-agent.tools 自动发现的工具；
+     *   3. 由 Filament Resource 自动生成的只读工具（config('cmf-agent.resource_tools') 白名单）。
      *
-     * 自动发现里无效或损坏的声明只记录日志并跳过，避免影响后台面板启动；
-     * 宿主显式配置的错误仍然抛出异常，便于开发期发现。
+     * 去重优先级（阻断4，与阶段约定一致）：宿主显式配置 > 自动发现 > Resource 生成。
+     * 自动发现里无效或损坏的声明只记录日志并跳过，避免影响后台面板启动；宿主显式配置的错误
+     * 仍然抛出异常，便于开发期发现。
      *
+     * @param  bool  $allowUndiscoveredPanel  注册早期（面板资源尚未 discover）时允许按白名单生成。
      * @return list<class-string<CmfAgentTool>>
      */
-    public static function toolClasses(): array
+    public static function toolClasses(?Panel $panel = null, bool $allowUndiscoveredPanel = false): array
     {
         /** @var list<class-string<CmfAgentTool>> $discovered */
         $discovered = [];
@@ -111,24 +196,66 @@ final class AgentPlugin implements Plugin
             $configured[] = $tool;
         }
 
-        return self::rejectDuplicateToolNames($discovered, $configured);
+        /** @var list<class-string<CmfAgentTool>> $generated */
+        $generated = [];
+
+        foreach (self::generatedResourceTools($panel, $allowUndiscoveredPanel) as $tool) {
+            if (! self::isCmfTool($tool)) {
+                Log::warning('已跳过无效的 CMF 资源工具生成结果。', ['tool' => $tool]);
+
+                continue;
+            }
+
+            $generated[] = $tool;
+        }
+
+        return self::rejectDuplicateToolNames($discovered, $configured, $generated);
     }
 
     /**
-     * 按 MCP 工具名去重，保留首个有效声明（自动发现 > 宿主配置）。
+     * 取 Filament Resource 自动生成的只读工具类名。生成失败不影响面板启动。
+     *
+     * @return list<class-string<CmfAgentTool>>
+     */
+    private static function generatedResourceTools(?Panel $panel, bool $allowUndiscoveredPanel): array
+    {
+        try {
+            return ResourceToolRegistry::make($panel)->toolClasses($allowUndiscoveredPanel);
+        } catch (Throwable $exception) {
+            // 单资源/单工具失败已由 ResourceToolRegistry 内部逐项隔离；走到这里说明是
+            // 生成链路的整体性异常，只记录而不让面板启动失败。
+            Log::warning('CMF 资源工具整体生成失败，已跳过（单资源异常已在 Registry 内隔离）。', ['exception_type' => $exception::class]);
+
+            return [];
+        }
+    }
+
+    /**
+     * 按 MCP 工具名去重，保留首个有效声明（宿主配置 > 自动发现 > Resource 生成）。
+     *
+     * 第七轮起：ResourceToolRegistry 已为每个资源分配绑定资源类的稳定工具名前缀；若两个不同资源类
+     * 得到相同前缀（哈希碰撞）则整组拒绝注册并记录日志，绝不生成同名工具给不同资源，因此生成工具不再重名。
+     * 这里保留“生成工具之间同名全部保留”的兜底分支，仅用于极端情况不丢失候选（请求期 shouldRegister()
+     * 仍按面板成员二次裁剪）。
      *
      * @param  list<class-string<CmfAgentTool>>  $discovered
      * @param  list<class-string<CmfAgentTool>>  $configured
+     * @param  list<class-string<CmfAgentTool>>  $generated
      * @return list<class-string<CmfAgentTool>>
      */
-    private static function rejectDuplicateToolNames(array $discovered, array $configured): array
+    private static function rejectDuplicateToolNames(array $discovered, array $configured, array $generated = []): array
     {
         $tools = [];
-        $names = [];
+        /** @var array<string, class-string<CmfAgentTool>> $ownerNames 手写（配置/发现）工具占用的名字 */
+        $ownerNames = [];
+        /** @var array<string, class-string<CmfAgentTool>> $generatedNames 生成工具已出现过的名字（仅记录） */
+        $generatedNames = [];
 
-        foreach (array_unique([...$discovered, ...$configured]) as $tool) {
+        // 先处理手写来源：宿主配置 > 自动发现，同名只保留首个。
+        foreach (array_values(array_unique([...$configured, ...$discovered])) as $tool) {
             $explicit = in_array($tool, $configured, true);
             $source = $explicit ? 'config' : (DiscoveredAgentTools::origin($tool) ?? 'discovery');
+
             try {
                 $name = app($tool)->name();
             } catch (Throwable $exception) {
@@ -145,10 +272,10 @@ final class AgentPlugin implements Plugin
                 continue;
             }
 
-            if (isset($names[$name])) {
+            if (isset($ownerNames[$name])) {
                 Log::warning('CMF 后台助手工具名重复，已保留首次声明。', [
                     'tool' => $tool,
-                    'duplicate_of' => $names[$name],
+                    'duplicate_of' => $ownerNames[$name],
                     'name' => $name,
                     'source' => $source,
                 ]);
@@ -156,7 +283,43 @@ final class AgentPlugin implements Plugin
                 continue;
             }
 
-            $names[$name] = $tool;
+            $ownerNames[$name] = $tool;
+            $tools[] = $tool;
+        }
+
+        // 再处理生成工具：与手写工具同名时让位（生成优先级最低）；生成工具之间同名一律保留。
+        foreach (array_values(array_unique($generated)) as $tool) {
+            try {
+                $name = app($tool)->name();
+            } catch (Throwable $exception) {
+                Log::warning('已跳过无法初始化的 CMF 资源生成工具。', [
+                    'tool' => $tool,
+                    'exception_type' => $exception::class,
+                ]);
+
+                continue;
+            }
+
+            if (isset($ownerNames[$name])) {
+                Log::warning('CMF 后台助手工具名与手写工具重复，生成工具已让位。', [
+                    'tool' => $tool,
+                    'name' => $name,
+                    'owner' => $ownerNames[$name],
+                ]);
+
+                continue;
+            }
+
+            if (isset($generatedNames[$name])) {
+                Log::info('同一面板存在同名资源工具候选，均保留，请求期按面板成员裁剪。', [
+                    'tool' => $tool,
+                    'name' => $name,
+                    'also' => $generatedNames[$name],
+                ]);
+            } else {
+                $generatedNames[$name] = $tool;
+            }
+
             $tools[] = $tool;
         }
 

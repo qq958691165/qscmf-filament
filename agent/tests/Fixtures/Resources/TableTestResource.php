@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Quansitech\Cmf\Agent\Tests\Fixtures\Resources;
 
 use Filament\Resources\Resource;
+use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Gate;
@@ -27,6 +29,14 @@ final class TableTestResource extends Resource implements AgentResource
     public static function canViewAny(): bool
     {
         return Gate::allows('viewAny', TestUser::class);
+    }
+
+    public static function table(Table $table): Table
+    {
+        return $table->columns([
+            TextColumn::make('name')->label('名称'),
+            TextColumn::make('email')->label('邮箱'),
+        ]);
     }
 
     public static function getEloquentQuery(): Builder
