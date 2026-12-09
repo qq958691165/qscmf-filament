@@ -30,11 +30,19 @@ final class TokenController
             $grant = (string) $request->input('grant_type', '');
 
             if (! $client->allowsGrant($grant)) {
+                if ($grant === 'refresh_token') {
+                    $refresh = $request->input('refresh_token');
+
+                    if (is_string($refresh) && $refresh !== '') {
+                        $this->issuer->revokeRefreshTokenForDisallowedClient($client->client_id, $refresh);
+                    }
+                }
+
                 throw new OAuthException('unauthorized_client', 'Client may not use this grant type.');
             }
 
             $result = match ($grant) {
-                'authorization_code' => $this->authorizationCode($request, $client->client_id, $client->name),
+                'authorization_code' => $this->authorizationCode($request, $client),
                 'refresh_token' => $this->refreshToken($request, $client->client_id, $client->name),
                 default => throw new OAuthException('unsupported_grant_type', 'Unsupported grant_type.'),
             };
@@ -48,7 +56,7 @@ final class TokenController
     /**
      * @return array{access_token: string, refresh_token: string|null, expires_in: int, scopes: list<string>, tools: list<string>}
      */
-    private function authorizationCode(Request $request, string $clientId, string $clientName): array
+    private function authorizationCode(Request $request, \Quansitech\Cmf\Agent\OAuth\Models\OAuthClient $client): array
     {
         $code = $request->input('code');
         $redirectUri = $request->input('redirect_uri');
@@ -58,7 +66,14 @@ final class TokenController
             throw new OAuthException('invalid_request', 'code, redirect_uri and code_verifier are required.');
         }
 
-        return $this->issuer->exchangeCode($clientId, $clientName, $code, $redirectUri, $verifier);
+        return $this->issuer->exchangeCode(
+            $client->client_id,
+            $client->name,
+            $code,
+            $redirectUri,
+            $verifier,
+            $client->allowsGrant('refresh_token'),
+        );
     }
 
     /**

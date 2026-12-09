@@ -9,6 +9,8 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Testing\TestResponse;
 use Laravel\Sanctum\SanctumServiceProvider;
 use Quansitech\Cmf\Agent\AgentPlugin;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthAuthCode;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\OAuth\Support\Pkce;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Models\Tenant;
@@ -85,6 +87,33 @@ final class OAuthTenancyTest extends TestCase
         $this->assertContains('tenant:acme', (array) $token->abilities);
     }
 
+    public function test_hidden_client_fields_cannot_override_the_server_resolved_workspace(): void
+    {
+        Tenant::query()->create(['name' => 'Acme', 'slug' => 'acme']);
+        Tenant::query()->create(['name' => 'Beta', 'slug' => 'beta']);
+        $this->actingAs($this->member(['acme', 'beta']), 'web');
+
+        $client = $this->registerClient(['tenant_slug' => 'acme']);
+        [, $challenge] = $this->pkce();
+        $consent = $this->get($this->authorizeUrl($client, $challenge))->assertOk();
+
+        $response = $this->post('/oauth/authorize', [
+            ...$this->approvalPayload($client, $challenge),
+            ...$this->consentNonceField($consent),
+            'tenant_slug' => 'beta',
+            'tenant' => 'beta',
+        ])->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayHasKey('code', $query);
+
+        $code = OAuthAuthCode::query()
+            ->where('code_hash', hash('sha256', (string) $query['code']))
+            ->firstOrFail();
+
+        $this->assertContains('tenant:acme', (array) $code->abilities);
+        $this->assertNotContains('tenant:beta', (array) $code->abilities);
+    }
+
     public function test_client_without_a_workspace_on_a_tenancy_panel_is_refused_on_consent(): void
     {
         Tenant::query()->create(['name' => 'Acme', 'slug' => 'acme']);
@@ -114,6 +143,8 @@ final class OAuthTenancyTest extends TestCase
         $client = $this->registerClient();
         [, $challenge] = $this->pkce();
 
+        $this->get($this->authorizeUrl($client, $challenge))->assertStatus(302);
+
         $response = $this->post('/oauth/authorize', [
             'decision' => 'approve',
             'client_id' => $client['client_id'],
@@ -128,6 +159,96 @@ final class OAuthTenancyTest extends TestCase
         $query = $this->queryParams($response);
         $this->assertSame('access_denied', $query['error'] ?? null);
         $this->assertArrayNotHasKey('code', $query);
+    }
+
+    public function test_workspace_switch_between_consent_and_submit_requires_a_new_consent(): void
+    {
+        Tenant::query()->create(['name' => 'Acme', 'slug' => 'acme']);
+        Tenant::query()->create(['name' => 'Beta', 'slug' => 'beta']);
+        $this->actingAs($this->member(['acme', 'beta']), 'web');
+
+        $client = $this->registerClient(['tenant_slug' => 'acme']);
+        [, $challenge] = $this->pkce();
+        $consent = $this->get($this->authorizeUrl($client, $challenge))->assertOk();
+
+        OAuthClient::query()->where('client_id', $client['client_id'])->firstOrFail()->forceFill([
+            'tenant_slug' => 'beta',
+        ])->save();
+
+        $payload = [
+            ...$this->approvalPayload($client, $challenge),
+            ...$this->consentNonceField($consent),
+        ];
+        $response = $this->post('/oauth/authorize', $payload)->assertRedirect();
+        $query = $this->queryParams($response);
+
+        $this->assertSame('invalid_request', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+
+        OAuthClient::query()->where('client_id', $client['client_id'])->firstOrFail()->forceFill([
+            'tenant_slug' => 'acme',
+        ])->save();
+
+        $retry = $this->post('/oauth/authorize', $payload)->assertRedirect();
+        $retryQuery = $this->queryParams($retry);
+
+        $this->assertSame('invalid_request', $retryQuery['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $retryQuery);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+    }
+
+    public function test_second_get_cannot_replace_the_first_pages_tenant_consent(): void
+    {
+        Tenant::query()->create(['name' => 'Acme', 'slug' => 'acme']);
+        Tenant::query()->create(['name' => 'Beta', 'slug' => 'beta']);
+        $this->actingAs($this->member(['acme', 'beta']), 'web');
+        $client = $this->registerClient(['tenant_slug' => 'acme']);
+        [, $challenge] = $this->pkce();
+        $first = $this->consentForm($this->get($this->authorizeUrl($client, $challenge))->assertOk());
+
+        OAuthClient::query()->where('client_id', $client['client_id'])->update(['tenant_slug' => 'beta']);
+        $second = $this->consentForm($this->get($this->authorizeUrl($client, $challenge))->assertOk());
+        $response = $this->post('/oauth/authorize', $first)->assertRedirect();
+        $this->assertSame('invalid_request', $this->queryParams($response)['error'] ?? null);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+
+        $response = $this->post('/oauth/authorize', $second)->assertRedirect();
+        $this->assertArrayHasKey('code', $this->queryParams($response));
+        $this->assertContains('tenant:beta', OAuthAuthCode::query()->sole()->abilities);
+    }
+
+    public function test_membership_loss_between_consent_and_submit_invalidates_the_pending_request(): void
+    {
+        Tenant::query()->create(['name' => 'Acme', 'slug' => 'acme']);
+        $actor = $this->member(['acme']);
+        $this->actingAs($actor, 'web');
+
+        $client = $this->registerClient(['tenant_slug' => 'acme']);
+        [, $challenge] = $this->pkce();
+        $consent = $this->get($this->authorizeUrl($client, $challenge))->assertOk();
+
+        $actor->forceFill(['tenant_slugs' => []])->save();
+
+        $payload = [
+            ...$this->approvalPayload($client, $challenge),
+            ...$this->consentNonceField($consent),
+        ];
+        $response = $this->post('/oauth/authorize', $payload)->assertRedirect();
+        $query = $this->queryParams($response);
+
+        $this->assertSame('access_denied', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+
+        $actor->forceFill(['tenant_slugs' => ['acme']])->save();
+
+        $retry = $this->post('/oauth/authorize', $payload)->assertRedirect();
+        $retryQuery = $this->queryParams($retry);
+
+        $this->assertSame('invalid_request', $retryQuery['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $retryQuery);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
     }
 
     public function test_user_without_membership_is_refused(): void
@@ -186,7 +307,25 @@ final class OAuthTenancyTest extends TestCase
     /** @param  array<string, mixed>  $client */
     private function approve(array $client, string $challenge): string
     {
-        $this->get('/oauth/authorize?'.http_build_query([
+        $consent = $this->get($this->authorizeUrl($client, $challenge))->assertOk();
+
+        $response = $this->post('/oauth/authorize', [
+            ...$this->approvalPayload($client, $challenge),
+            ...$this->consentNonceField($consent),
+        ])
+            ->assertRedirect();
+
+        $query = $this->queryParams($response);
+        $this->assertArrayNotHasKey('error', $query);
+        $this->assertArrayHasKey('code', $query);
+
+        return (string) $query['code'];
+    }
+
+    /** @param  array<string, mixed>  $client */
+    private function authorizeUrl(array $client, string $challenge): string
+    {
+        return '/oauth/authorize?'.http_build_query([
             'response_type' => 'code',
             'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0],
@@ -194,9 +333,13 @@ final class OAuthTenancyTest extends TestCase
             'code_challenge_method' => 'S256',
             'scope' => 'read',
             'state' => 'st',
-        ]))->assertOk();
+        ]);
+    }
 
-        $response = $this->post('/oauth/authorize', [
+    /** @param  array<string, mixed>  $client */
+    private function approvalPayload(array $client, string $challenge): array
+    {
+        return [
             'decision' => 'approve',
             'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0],
@@ -205,13 +348,7 @@ final class OAuthTenancyTest extends TestCase
             'code_challenge_method' => 'S256',
             'scope' => 'read',
             'state' => 'st',
-        ])->assertRedirect();
-
-        $query = $this->queryParams($response);
-        $this->assertArrayNotHasKey('error', $query);
-        $this->assertArrayHasKey('code', $query);
-
-        return (string) $query['code'];
+        ];
     }
 
     /** @param  array<string, mixed>  $client */

@@ -28,6 +28,7 @@ use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\AdminPanelProvider;
 use Quansitech\Cmf\Core\CmfCoreServiceProvider;
 use RyanChandler\BladeCaptureDirective\BladeCaptureDirectiveServiceProvider;
+use Illuminate\Testing\TestResponse;
 
 abstract class TestCase extends Orchestra
 {
@@ -85,5 +86,27 @@ abstract class TestCase extends Orchestra
         parent::setUp();
 
         Filament::setCurrentPanel(Filament::getPanel('admin'));
+    }
+
+    /** @return array<string, string> */
+    protected function consentForm(TestResponse $response): array
+    {
+        $document = new \DOMDocument;
+        @$document->loadHTML((string) $response->getContent());
+        $fields = [];
+
+        foreach ((new \DOMXPath($document))->query('//form/input[@type="hidden"]') as $input) {
+            $fields[$input->getAttribute('name')] = $input->getAttribute('value');
+        }
+
+        return ['decision' => 'approve', ...$fields];
+    }
+
+    /** @return array<string, string> */
+    protected function consentNonceField(TestResponse $response): array
+    {
+        $nonce = $this->consentForm($response)['consent_nonce'] ?? null;
+
+        return is_string($nonce) && $nonce !== '' ? ['consent_nonce' => $nonce] : [];
     }
 }

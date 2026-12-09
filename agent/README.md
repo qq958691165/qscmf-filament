@@ -277,7 +277,7 @@ DB::transaction(function () use ($actor, $id, $newTitle, $oldTitle) {
 
 同意时会把“当前账号角色允许且属于本次 scope”的工具名快照写入授权码和令牌，并为每个工具签发对应的 `tool:{name}` 能力。之后新注册的工具，或角色后来才允许的工具，不会进入既有授权；角色收紧后即使工具仍在快照中，每次 MCP 调用也会再次检查角色并拒绝。若确认时没有可用工具，授权仍保持显式空工具快照，不会退化成“以后允许全部工具”。只请求 read 时快照只读工具，只请求 write 时快照写工具，同时请求二者才会包含两类。服务端会把同意页对应的 scope 绑定到本次授权请求，提交时不能借修改 POST 扩大客户端请求的范围。
 
-Access token 默认 60 分钟。只有请求 `offline_access`、`oauth.refresh_token=true`，且客户端注册了 `refresh_token` grant 时才签发 refresh token；同意页也只在这种实际可签发的情况下展示离线访问承诺，并把该决定快照进授权码，避免之后配置变化补发未展示的 refresh token。refresh token 默认有效期 1 天；旧授权在轮换前保持原有 `refresh_expires_at`，每次实际签发新 refresh token 时才按当时的 `refresh_token_ttl_days` 计算。已完成旧版本授权、能够出示有效 refresh token 的链仍可继续轮换并升级到新记录。历史 `refresh_expires_at=null` 按旧 30 天策略从该行 `created_at` 推算，迁移会回填；null 不表示永不过期。支持 refresh token 的客户端必须保存每次轮换后的新值，不得复用旧 refresh token。
+Access token 默认 60 分钟。只有请求 `offline_access`、`oauth.refresh_token=true`，且客户端注册了 `refresh_token` grant 时才签发 refresh token；同意页也只在这种实际可签发的情况下展示离线访问；每次渲染会生成一次性 consent nonce，重复打开同一授权 URL 会让旧页面失效，`POST /oauth/authorize` 只接受该 nonce 对应的服务端快照。POST 还会核对展示时的 refresh 决策和 TTL，任一变化都会作废旧页面并要求重新授权。授权码保存确认时的 refresh 决策与 TTL；兑换时当前 TTL 不一致则拒绝兑换并终止该链，避免 POST 后配置或 grant 变化补发页面未承诺的 refresh token。refresh token 默认有效期 1 天；旧授权在轮换前保持原有 `refresh_expires_at`，每次实际签发新 refresh token 时才按当时的 `refresh_token_ttl_days` 计算。已完成旧版本授权、能够出示有效 refresh token 的链仍可继续轮换并升级到新记录。历史 `refresh_expires_at=null` 按旧 30 天策略从该行 `created_at` 推算，迁移会回填；null 不表示永不过期。支持 refresh token 的客户端必须保存每次轮换后的新值，不得复用旧 refresh token。
 
 默认 MCP 端点是 `POST /mcp`，OAuth 路由前缀是 `/oauth`，可用配置修改。`/admin/agent-access` 手动令牌页已移除，旧路由/快照有恒拒保护，没有配置可恢复。`Manage:AgentToken` 仍用于 OAuth 授权与 MCP 调用，不是恢复旧页面的权限。
 

@@ -79,13 +79,15 @@ final class AuthorizeController
         }
 
         try {
-            $this->establishTenantContext($client, $actor);
+            $tenantSlug = $this->establishTenantContext($client, $actor);
         } catch (OAuthException $exception) {
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }
 
         [$accountName, $accountEmail] = $this->accountIdentity($actor);
-        $this->rememberPendingRequest($request, $client, $redirectUri, $challenge, $scopes, $state, $actor);
+        $refreshPolicy = $this->refreshPolicy($scopes, $client);
+        $consentNonce = Pkce::random(32);
+        $this->rememberPendingRequest($request, $consentNonce, $client, $redirectUri, $challenge, $scopes, $state, $actor, $tenantSlug, $refreshPolicy);
 
         return response()->view('cmf-agent::oauth.consent', [
             'action' => url(trim((string) config('cmf-agent.oauth.path', 'oauth'), '/').'/authorize'),
@@ -101,10 +103,11 @@ final class AuthorizeController
             'state' => is_string($state) ? $state : null,
             'clientId' => $client->client_id,
             'redirectUri' => $redirectUri,
+            'consentNonce' => $consentNonce,
             'codeChallenge' => $challenge,
             'codeChallengeMethod' => 'S256',
-            'willIssueRefreshToken' => $this->issuer->willIssueRefreshToken($scopes, $client),
-            'refreshTokenTtlDays' => $this->issuer->refreshTokenTtlDays(),
+            'willIssueRefreshToken' => $refreshPolicy['will_issue_refresh_token'],
+            'refreshTokenTtlDays' => $refreshPolicy['refresh_token_ttl_days'],
         ]);
     }
 
@@ -118,6 +121,41 @@ final class AuthorizeController
 
         $redirectUri = (string) $request->input('redirect_uri');
         $state = $request->input('state');
+        $clientSlug = $client->tenant_slug;
+        $panel = Filament::getCurrentPanel();
+
+        if ($panel !== null && $panel->hasTenancy() && (! is_string($clientSlug) || trim($clientSlug) === '')) {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('access_denied', 'This client is not bound to a workspace.'),
+                $state,
+            ));
+        }
+
+        if ((string) $request->input('decision', 'deny') !== 'approve') {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('access_denied', 'The user denied the authorization request.'),
+                $state,
+            ));
+        }
+
+        $nonce = $request->input('consent_nonce');
+
+        if (! is_string($nonce) || $nonce === '') {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('invalid_request', 'The consent form is missing its one-time request identifier.'),
+                $state,
+            ));
+        }
+
+        $pending = $request->session()->get($this->pendingRequestKey($nonce));
+
+        if (! is_array($pending)) {
+            return $this->redirectWith($redirectUri, $this->errorParams(
+                new OAuthException('invalid_request', 'The consent form has expired or was already used. Start again from the client.'),
+                $state,
+            ));
+        }
+
         $challenge = (string) $request->input('code_challenge');
         $method = (string) $request->input('code_challenge_method', '');
 
@@ -139,15 +177,6 @@ final class AuthorizeController
         abort_unless(AgentPlugin::tokenPageEnabled(), 404);
         abort_unless(Agents::allows(AgentPlugin::MANAGE_TOKENS), 403);
 
-        if ((string) $request->input('decision', 'deny') !== 'approve') {
-            $this->forgetPendingRequest($request, $client->client_id, $challenge);
-
-            return $this->redirectWith($redirectUri, $this->errorParams(
-                new OAuthException('access_denied', 'The user denied the authorization request.'),
-                $state,
-            ));
-        }
-
         $actor = Filament::auth()->user();
 
         if (! $actor instanceof Model) {
@@ -156,19 +185,35 @@ final class AuthorizeController
 
         try {
             $tenantSlug = $this->establishTenantContext($client, $actor);
-            $this->assertPendingRequest($request, $client, $redirectUri, $challenge, $scopes, $state, $actor);
+            $this->assertPendingRequest($request, $pending, $client, $redirectUri, $challenge, $scopes, $state, $actor);
+            $this->assertTenantContextUnchanged($request, $pending, $tenantSlug);
+            $this->assertRefreshPolicyUnchanged($request, $pending, $client, $scopes);
         } catch (OAuthException $exception) {
+            $this->forgetPendingRequest($request, $nonce, $pending);
+
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }
 
         try {
             $tools = $this->issuer->toolsForScopes($scopes);
-            $issued = $this->issuer->issueCode($actor, $client, $redirectUri, $scopes, $tools, $challenge, $tenantSlug);
+            $issued = $this->issuer->issueCode(
+                $actor,
+                $client,
+                $redirectUri,
+                $scopes,
+                $tools,
+                $challenge,
+                $tenantSlug,
+                $pending['will_issue_refresh_token'],
+                $pending['refresh_token_ttl_days'],
+            );
         } catch (OAuthException $exception) {
+            $this->forgetPendingRequest($request, $nonce, $pending);
+
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }
 
-        $this->forgetPendingRequest($request, $client->client_id, $challenge);
+        $this->forgetPendingRequest($request, $nonce, $pending);
 
         return $this->redirectWith($redirectUri, array_filter([
             'code' => $issued['code'],
@@ -311,52 +356,68 @@ final class AuthorizeController
      * read/write grant by changing the POST body.
      *
      * @param  list<string>  $scopes
+     * @param  array{will_issue_refresh_token: bool, refresh_token_ttl_days: int}  $refreshPolicy
      */
     private function rememberPendingRequest(
         Request $request,
+        string $nonce,
         OAuthClient $client,
         string $redirectUri,
         string $challenge,
         array $scopes,
         mixed $state,
         Model $actor,
+        ?string $tenantSlug,
+        array $refreshPolicy,
     ): void {
-        $request->session()->put($this->pendingRequestKey($client->client_id, $challenge), [
+        $previousNonce = $request->session()->get($this->pendingPointerKey($client->client_id, $challenge));
+
+        if (is_string($previousNonce) && $previousNonce !== '') {
+            $request->session()->forget($this->pendingRequestKey($previousNonce));
+        }
+
+        $request->session()->put($this->pendingRequestKey($nonce), [
             'client_id' => $client->client_id,
             'redirect_uri' => $redirectUri,
             'code_challenge' => $challenge,
+            'consent_nonce' => $nonce,
             'scopes' => $this->canonicalScopes($scopes),
             'state' => is_string($state) ? $state : null,
             'user_type' => $actor->getMorphClass(),
             'user_id' => (string) $actor->getKey(),
+            'tenant_slug' => $tenantSlug,
+            'will_issue_refresh_token' => $refreshPolicy['will_issue_refresh_token'],
+            'refresh_token_ttl_days' => $refreshPolicy['refresh_token_ttl_days'],
             'expires_at' => now()->addMinutes(10)->getTimestamp(),
         ]);
+
+        $request->session()->put($this->pendingPointerKey($client->client_id, $challenge), $nonce);
     }
 
     /**
      * @param  list<string>  $scopes
+     * @return array<string, mixed>
      *
      * @throws OAuthException
      */
     private function assertPendingRequest(
         Request $request,
+        array $pending,
         OAuthClient $client,
         string $redirectUri,
         string $challenge,
         array $scopes,
         mixed $state,
         Model $actor,
-    ): void {
-        $key = $this->pendingRequestKey($client->client_id, $challenge);
-        $pending = $request->session()->get($key);
-
-        if (! is_array($pending) || (int) ($pending['expires_at'] ?? 0) < now()->getTimestamp()) {
+    ): array {
+        if ((int) ($pending['expires_at'] ?? 0) < now()->getTimestamp()) {
             throw new OAuthException('invalid_request', 'The authorization request is missing or has expired. Start again from the client.');
         }
 
         $sameRequest = ($pending['client_id'] ?? null) === $client->client_id
             && ($pending['redirect_uri'] ?? null) === $redirectUri
             && ($pending['code_challenge'] ?? null) === $challenge
+            && ($pending['consent_nonce'] ?? null) === (is_string($request->input('consent_nonce')) ? $request->input('consent_nonce') : null)
             && ($pending['state'] ?? null) === (is_string($state) ? $state : null)
             && ($pending['user_type'] ?? null) === $actor->getMorphClass()
             && (string) ($pending['user_id'] ?? '') === (string) $actor->getKey();
@@ -368,16 +429,104 @@ final class AuthorizeController
         if (($pending['scopes'] ?? null) !== $this->canonicalScopes($scopes)) {
             throw new OAuthException('invalid_scope', 'The requested scopes cannot be changed after consent is shown.');
         }
+
+        return $pending;
     }
 
-    private function forgetPendingRequest(Request $request, string $clientId, string $challenge): void
-    {
-        $request->session()->forget($this->pendingRequestKey($clientId, $challenge));
+    /**
+     * The tenant was resolved and shown by GET. A later POST must resolve the
+     * same server-side workspace; client fields and the actor's broader
+     * membership are never enough to move an already-rendered grant.
+     *
+     * @param  array<string, mixed>  $pending
+     *
+     * @throws OAuthException
+     */
+    private function assertTenantContextUnchanged(
+        Request $request,
+        array $pending,
+        ?string $tenantSlug,
+    ): void {
+        if (($pending['tenant_slug'] ?? null) !== $tenantSlug) {
+            $this->forgetPendingRequest($request, (string) $pending['consent_nonce'], $pending);
+
+            throw new OAuthException('invalid_request', 'The workspace changed after consent was shown. Start again from the client.');
+        }
     }
 
-    private function pendingRequestKey(string $clientId, string $challenge): string
+    /**
+     * Refresh can be promised on the consent screen only with the exact decision
+     * and TTL shown there. If mutable configuration or client grants move while
+     * the form is open, force a fresh render rather than widening or narrowing
+     * the grant silently.
+     *
+     * @param  array<string, mixed>  $pending
+     * @param  list<string>  $scopes
+     *
+     * @throws OAuthException
+     */
+    private function assertRefreshPolicyUnchanged(
+        Request $request,
+        array $pending,
+        OAuthClient $client,
+        array $scopes,
+    ): void {
+        $confirmed = $pending['will_issue_refresh_token'] ?? null;
+        $confirmedTtl = $pending['refresh_token_ttl_days'] ?? null;
+
+        if (! is_bool($confirmed) || ! is_int($confirmedTtl)) {
+            $this->forgetPendingRequest($request, (string) $pending['consent_nonce'], $pending);
+
+            throw new OAuthException('invalid_request', 'The authorization request is missing its confirmed refresh policy. Start again from the client.');
+        }
+
+        $current = $this->refreshPolicy($scopes, $client);
+        $changed = $confirmed !== $current['will_issue_refresh_token'];
+
+        if (! $changed && $confirmed && $confirmedTtl !== $current['refresh_token_ttl_days']) {
+            $changed = true;
+        }
+
+        if ($changed) {
+            $this->forgetPendingRequest($request, (string) $pending['consent_nonce'], $pending);
+
+            throw new OAuthException('invalid_request', 'The refresh policy changed after consent was shown. Start again from the client.');
+        }
+    }
+
+    /**
+     * @param  list<string>  $scopes
+     * @return array{will_issue_refresh_token: bool, refresh_token_ttl_days: int}
+     */
+    private function refreshPolicy(array $scopes, OAuthClient $client): array
     {
-        return 'cmf_agent_oauth_pending.'.hash('sha256', $clientId."\0".$challenge);
+        return [
+            'will_issue_refresh_token' => $this->issuer->willIssueRefreshToken($scopes, $client),
+            'refresh_token_ttl_days' => $this->issuer->refreshTokenTtlDays(),
+        ];
+    }
+
+    private function forgetPendingRequest(Request $request, string $nonce, array $pending): void
+    {
+        $request->session()->forget($this->pendingRequestKey($nonce));
+
+        $clientId = (string) ($pending['client_id'] ?? '');
+        $challenge = (string) ($pending['code_challenge'] ?? '');
+        $pointerKey = $this->pendingPointerKey($clientId, $challenge);
+
+        if ($request->session()->get($pointerKey) === $nonce) {
+            $request->session()->forget($pointerKey);
+        }
+    }
+
+    private function pendingRequestKey(string $nonce): string
+    {
+        return 'cmf_agent_oauth_pending.nonce.'.$nonce;
+    }
+
+    private function pendingPointerKey(string $clientId, string $challenge): string
+    {
+        return 'cmf_agent_oauth_pending.pointer.'.hash('sha256', $clientId."\0".$challenge);
     }
 
     /**

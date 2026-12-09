@@ -54,8 +54,6 @@ final class OAuthClient extends Model
 
     public function allowsGrant(string $grant): bool
     {
-        $grants = $this->grantTypes();
-
-        return $grants === [] || in_array($grant, $grants, true);
+        return in_array($grant, $this->grantTypes(), true);
     }
 }

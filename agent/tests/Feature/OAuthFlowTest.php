@@ -243,7 +243,7 @@ final class OAuthFlowTest extends TestCase
     /** @param  array<string, mixed>  $client */
     private function approve(array $client, string $challenge, string $scope, ?string $state): string
     {
-        $this->get($this->authorizeUrl($client, $challenge, $scope, $state))->assertOk();
+        $consent = $this->get($this->authorizeUrl($client, $challenge, $scope, $state))->assertOk();
 
         $payload = [
             'decision' => 'approve',
@@ -254,6 +254,7 @@ final class OAuthFlowTest extends TestCase
             'code_challenge_method' => 'S256',
             'scope' => $scope,
             'state' => $state,
+            ...$this->consentNonceField($consent),
         ];
 
         $response = $this->post('/oauth/authorize', $payload)->assertRedirect();

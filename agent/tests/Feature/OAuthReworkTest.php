@@ -509,7 +509,7 @@ final class OAuthReworkTest extends TestCase
     /** @param  array<string, mixed>  $client */
     private function approve(array $client, string $challenge, string $scope = 'read'): string
     {
-        $this->get('/oauth/authorize?'.http_build_query([
+        $consent = $this->get('/oauth/authorize?'.http_build_query([
             'response_type' => 'code',
             'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0],
@@ -528,6 +528,7 @@ final class OAuthReworkTest extends TestCase
             'code_challenge_method' => 'S256',
             'scope' => $scope,
             'state' => 'st',
+            ...$this->consentNonceField($consent),
         ])->assertRedirect();
 
         $query = $this->queryParams($response);

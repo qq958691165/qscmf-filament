@@ -17,6 +17,7 @@ use Livewire\Livewire;
 use Packstub\Agents\Facades\Agents;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthAuthCode;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
@@ -121,9 +122,12 @@ final class OAuthAuthorizationManagementTest extends TestCase
         [, $challenge] = $this->pkce();
         $this->actingAs($this->actor(), 'web');
 
-        $this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk();
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk();
 
-        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read write'))
+        $response = $this->post('/oauth/authorize', [
+            ...$this->consentForm($consent),
+            'scope' => 'read write',
+        ])
             ->assertRedirect();
 
         $query = $this->queryParams($response);
@@ -272,14 +276,17 @@ final class OAuthAuthorizationManagementTest extends TestCase
         [$verifier, $challenge] = $this->pkce();
         $this->actingAs($this->actor(), 'web');
 
-        $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
             ->assertOk()
             ->assertDontSee(__('Offline access'));
 
-        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read offline_access'))
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
             ->assertRedirect();
         $query = $this->queryParams($response);
         $this->assertArrayHasKey('code', $query);
+
+        $code = OAuthAuthCode::query()->where('code_hash', hash('sha256', (string) $query['code']))->firstOrFail();
+        $this->assertNotContains('offline_access', $code->abilities);
 
         config(['cmf-agent.oauth.refresh_token' => true]);
         $token = $this->postJson('/oauth/token', [
@@ -295,6 +302,278 @@ final class OAuthAuthorizationManagementTest extends TestCase
         $this->assertNull(OAuthToken::query()->latest('id')->value('refresh_token_hash'));
     }
 
+    public function test_enabling_refresh_between_consent_and_submit_requires_a_new_consent(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-09 10:00:00 UTC'));
+        config(['cmf-agent.oauth.refresh_token' => false]);
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertDontSee(__('Offline access'));
+
+        config(['cmf-agent.oauth.refresh_token' => true]);
+
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+
+        if (isset($query['code'])) {
+            $token = $this->postJson('/oauth/token', [
+                'grant_type' => 'authorization_code',
+                'client_id' => $client['client_id'],
+                'code' => (string) $query['code'],
+                'redirect_uri' => $client['redirect_uris'][0],
+                'code_verifier' => $verifier,
+            ])->assertOk();
+
+            $this->assertNull(
+                $token->json('refresh_token'),
+                'Enabling refresh after the consent screen rendered must not mint an unpromised refresh token.',
+            );
+        }
+
+        $this->assertSame('invalid_request', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+        $this->assertSame(0, OAuthChain::query()->count());
+
+        config(['cmf-agent.oauth.refresh_token' => false]);
+        $retry = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $retryQuery = $this->queryParams($retry);
+
+        $this->assertSame('invalid_request', $retryQuery['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $retryQuery);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+    }
+
+    public function test_adding_refresh_grant_between_consent_and_submit_requires_a_new_consent(): void
+    {
+        $client = $this->postJson('/oauth/register', [
+            'client_name' => 'Authorization Code Only',
+            'redirect_uris' => ['https://code-only.example.test/callback'],
+            'grant_types' => ['authorization_code'],
+            'token_endpoint_auth_method' => 'none',
+        ])->assertStatus(201)->json();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertDontSee(__('Offline access'));
+
+        OAuthClient::query()->where('client_id', $client['client_id'])->firstOrFail()->forceFill([
+            'grant_types' => ['authorization_code', 'refresh_token'],
+        ])->save();
+
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+
+        if (isset($query['code'])) {
+            $token = $this->postJson('/oauth/token', [
+                'grant_type' => 'authorization_code',
+                'client_id' => $client['client_id'],
+                'code' => (string) $query['code'],
+                'redirect_uri' => $client['redirect_uris'][0],
+                'code_verifier' => $verifier,
+            ])->assertOk();
+
+            $this->assertNull(
+                $token->json('refresh_token'),
+                'Adding the refresh_token grant after consent rendered must not mint an unpromised refresh token.',
+            );
+        }
+
+        $this->assertSame('invalid_request', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+        $this->assertSame(0, OAuthChain::query()->count());
+    }
+
+    public function test_extending_refresh_ttl_between_consent_and_submit_requires_a_new_consent(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-09 10:00:00 UTC'));
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 1]);
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertSee(__('This client can refresh access without asking you to sign in again for :days days, until the refresh token expires or you revoke access.', ['days' => 1]));
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 3]);
+
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+
+        if (isset($query['code'])) {
+            $token = $this->postJson('/oauth/token', [
+                'grant_type' => 'authorization_code',
+                'client_id' => $client['client_id'],
+                'code' => (string) $query['code'],
+                'redirect_uri' => $client['redirect_uris'][0],
+                'code_verifier' => $verifier,
+            ])->assertOk();
+            $row = OAuthToken::query()->latest('id')->firstOrFail();
+
+            $this->assertNotNull($token->json('refresh_token'));
+            $this->assertTrue(
+                $row->refresh_expires_at?->equalTo(now()->addDay()),
+                'A submitted consent must not silently extend the refresh lifetime beyond the one-day promise it rendered.',
+            );
+        }
+
+        $this->assertSame('invalid_request', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+        $this->assertSame(0, OAuthChain::query()->count());
+    }
+
+    public function test_refresh_policy_tightening_between_consent_and_submit_requires_a_new_consent(): void
+    {
+        config([
+            'cmf-agent.oauth.refresh_token' => true,
+            'cmf-agent.oauth.refresh_token_ttl_days' => 5,
+        ]);
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertSee(__('This client can refresh access without asking you to sign in again for :days days, until the refresh token expires or you revoke access.', ['days' => 5]));
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 1]);
+
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+
+        $this->assertSame('invalid_request', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+        $this->assertSame(0, OAuthChain::query()->count());
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 5]);
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertSee(__('Offline access'));
+
+        config(['cmf-agent.oauth.refresh_token' => false]);
+
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+
+        $this->assertSame('invalid_request', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+        $this->assertSame(0, OAuthChain::query()->count());
+    }
+
+    public function test_unchanged_refresh_policy_still_issues_the_promised_refresh_token(): void
+    {
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertSee(__('Offline access'));
+
+        $response = $this->post('/oauth/authorize', [
+            ...$this->approvalPayload($client, $challenge, 'read offline_access'),
+            ...$this->consentNonceField($consent),
+        ])
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayHasKey('code', $query);
+
+        $code = OAuthAuthCode::query()->where('code_hash', hash('sha256', (string) $query['code']))->firstOrFail();
+        $this->assertContains('offline_access', $code->abilities);
+
+        $token = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => (string) $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ])->assertOk();
+
+        $this->assertIsString($token->json('access_token'));
+        $this->assertIsString($token->json('refresh_token'));
+        $this->assertNotSame('', $token->json('refresh_token'));
+    }
+
+    public function test_second_get_cannot_replace_the_first_pages_refresh_consent(): void
+    {
+        config(['cmf-agent.oauth.refresh_token' => false]);
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $first = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()->assertDontSee(__('Offline access'));
+        $firstForm = $this->consentForm($first);
+
+        config(['cmf-agent.oauth.refresh_token' => true]);
+        $second = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()->assertSee(__('Offline access'));
+        $secondForm = $this->consentForm($second);
+
+        $old = $this->post('/oauth/authorize', $firstForm)->assertRedirect();
+        $query = $this->queryParams($old);
+        $this->assertSame('invalid_request', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+        $this->assertNotSame($firstForm['consent_nonce'], $secondForm['consent_nonce']);
+
+        $current = $this->post('/oauth/authorize', $secondForm)->assertRedirect();
+        $this->assertArrayHasKey('code', $this->queryParams($current));
+        $replay = $this->post('/oauth/authorize', $secondForm)->assertRedirect();
+        $this->assertSame('invalid_request', $this->queryParams($replay)['error'] ?? null);
+        $this->assertSame(1, OAuthAuthCode::query()->count());
+    }
+
+    public function test_consent_nonce_cannot_be_missing_forged_or_borrowed_from_another_request(): void
+    {
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        [, $otherChallenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+        $first = $this->consentForm($this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk());
+        $other = $this->consentForm($this->get($this->authorizeUrl($client, $otherChallenge, 'read'))->assertOk());
+
+        $missing = $first;
+        unset($missing['consent_nonce']);
+        $response = $this->post('/oauth/authorize', $missing)->assertRedirect();
+        $this->assertSame('invalid_request', $this->queryParams($response)['error'] ?? null);
+
+        $response = $this->post('/oauth/authorize', [...$first, 'consent_nonce' => Pkce::random(32)])->assertRedirect();
+        $this->assertSame('invalid_request', $this->queryParams($response)['error'] ?? null);
+
+        $response = $this->post('/oauth/authorize', [...$first, 'consent_nonce' => $other['consent_nonce']])->assertRedirect();
+        $this->assertSame('invalid_request', $this->queryParams($response)['error'] ?? null);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+    }
+
+    public function test_code_exchange_rejects_extended_refresh_ttl_and_cannot_revive_after_restore(): void
+    {
+        $this->assertCodeRefreshTtlChangeRejected(1, 5);
+    }
+
+    public function test_code_exchange_rejects_shortened_refresh_ttl_and_cannot_revive_after_restore(): void
+    {
+        $this->assertCodeRefreshTtlChangeRejected(5, 1);
+    }
+
     public function test_authorization_code_only_client_cannot_receive_offline_access(): void
     {
         $client = $this->postJson('/oauth/register', [
@@ -306,11 +585,11 @@ final class OAuthAuthorizationManagementTest extends TestCase
         [$verifier, $challenge] = $this->pkce();
         $this->actingAs($this->actor(), 'web');
 
-        $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
             ->assertOk()
             ->assertDontSee(__('Offline access'));
 
-        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read offline_access'))
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
             ->assertRedirect();
         $query = $this->queryParams($response);
         $this->assertArrayHasKey('code', $query);
@@ -325,6 +604,139 @@ final class OAuthAuthorizationManagementTest extends TestCase
 
         $this->assertNull($token->json('refresh_token'));
         $this->assertSame('read', $token->json('scope'));
+    }
+
+    public function test_removing_refresh_grant_before_code_exchange_cannot_issue_or_revive_a_refresh_token(): void
+    {
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))
+            ->assertOk()
+            ->assertSee(__('Offline access'));
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayHasKey('code', $query);
+
+        OAuthClient::query()->where('client_id', $client['client_id'])->firstOrFail()->forceFill([
+            'grant_types' => ['authorization_code'],
+        ])->save();
+
+        $token = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => (string) $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ])->assertOk();
+        $refresh = $token->json('refresh_token');
+        $row = OAuthToken::query()->latest('id')->firstOrFail();
+
+        $this->assertIsString($token->json('access_token'));
+        $this->assertNotSame('', $token->json('access_token'));
+        $this->assertNull($refresh, 'The current client grant no longer permits a refresh token.');
+        $this->assertNull($row->refresh_token_hash);
+        $this->assertNull($row->refresh_expires_at);
+
+        OAuthClient::query()->where('client_id', $client['client_id'])->firstOrFail()->forceFill([
+            'grant_types' => ['authorization_code', 'refresh_token'],
+        ])->save();
+
+        if (is_string($refresh) && $refresh !== '') {
+            $this->refresh($client, $refresh)->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
+        }
+
+        $this->assertSame(1, OAuthToken::query()->count());
+    }
+
+    public function test_losing_refresh_grant_revokes_an_existing_refresh_token_permanently(): void
+    {
+        $actor = $this->actor();
+        $client = $this->registerClient();
+        [$chain, $row, $grant] = $this->grant($actor, $client, 'read offline_access');
+        $refresh = (string) $grant->json('refresh_token');
+        $this->assertNotSame('', $refresh);
+
+        $stored = OAuthClient::query()->where('client_id', $client['client_id'])->firstOrFail();
+        $stored->forceFill(['grant_types' => ['authorization_code']])->save();
+
+        $this->actingAs($actor, 'web');
+        $this->refresh($client, $refresh)
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'unauthorized_client');
+
+        $stored->forceFill(['grant_types' => ['authorization_code', 'refresh_token']])->save();
+
+        $this->refresh($client, $refresh)
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+
+        $this->assertTrue($chain->fresh()->isRevoked());
+        $this->assertNotNull($row->fresh()->revoked_at);
+        $this->assertNull(PersonalAccessToken::query()->find($row->access_token_id));
+        $this->assertSame(1, OAuthToken::query()->where('chain_id', $chain->chain_id)->count());
+    }
+
+    public function test_empty_grant_list_is_denied_and_restoring_explicit_grants_keeps_the_normal_flow(): void
+    {
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))->assertOk();
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayHasKey('code', $query);
+
+        $stored = OAuthClient::query()->where('client_id', $client['client_id'])->firstOrFail();
+        $stored->forceFill(['grant_types' => []])->save();
+
+        $rejected = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => (string) $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ])->assertStatus(400)->assertJsonPath('error', 'unauthorized_client');
+
+        $this->assertSame('unauthorized_client', $rejected->json('error'));
+        $this->assertFalse($stored->fresh()->allowsGrant('authorization_code'));
+        $this->assertFalse($stored->fresh()->allowsGrant('refresh_token'));
+        $this->assertSame(0, OAuthToken::query()->count());
+
+        $stored->forceFill(['grant_types' => ['authorization_code', 'refresh_token']])->save();
+
+        $token = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => (string) $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ])->assertOk();
+
+        $this->assertIsString($token->json('access_token'));
+        $this->assertIsString($token->json('refresh_token'));
+    }
+
+    public function test_configured_client_without_explicit_grant_types_keeps_the_default_grant_contract(): void
+    {
+        config(['cmf-agent.oauth.clients' => [
+            'legacy-default' => [
+                'name' => 'Legacy Default',
+                'redirect_uris' => ['https://legacy.example.test/callback'],
+                'token_endpoint_auth_method' => 'none',
+            ],
+        ]]);
+
+        $client = app(\Quansitech\Cmf\Agent\OAuth\OAuthClientRegistry::class)->find('legacy-default');
+
+        $this->assertNotNull($client);
+        $this->assertSame(['authorization_code', 'refresh_token'], $client->grantTypes());
+        $this->assertTrue($client->allowsGrant('authorization_code'));
+        $this->assertTrue($client->allowsGrant('refresh_token'));
     }
 
     public function test_legacy_refresh_chain_without_the_offline_marker_can_still_rotate(): void
@@ -396,14 +808,109 @@ final class OAuthAuthorizationManagementTest extends TestCase
         [, $challenge] = $this->pkce();
         $this->actingAs($this->actor(), 'web');
 
-        $this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk();
-        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read offline_access'))
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk();
+        $response = $this->post('/oauth/authorize', [
+            ...$this->consentForm($consent),
+            'scope' => 'read offline_access',
+        ])
             ->assertRedirect();
 
         $query = $this->queryParams($response);
         $this->assertSame('invalid_scope', $query['error'] ?? null);
         $this->assertArrayNotHasKey('code', $query);
         $this->assertSame(0, OAuthChain::query()->count());
+    }
+
+    public function test_array_scope_is_rejected_as_invalid_scope_on_get_and_post(): void
+    {
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk();
+
+        $get = $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => ['read'],
+            'state' => 'state-1',
+        ]))->assertRedirect();
+        $getQuery = $this->queryParams($get);
+
+        $this->assertSame('invalid_scope', $getQuery['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $getQuery);
+
+        $post = $this->post('/oauth/authorize', [
+            'decision' => 'approve',
+            ...$this->consentNonceField($consent),
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'response_type' => 'code',
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => ['read'],
+            'state' => 'state-1',
+        ])->assertRedirect();
+        $postQuery = $this->queryParams($post);
+
+        $this->assertSame('invalid_scope', $postQuery['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $postQuery);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+        $this->assertSame(0, OAuthChain::query()->count());
+
+        $integerPost = $this->post('/oauth/authorize', [
+            'decision' => 'approve',
+            ...$this->consentNonceField($consent),
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'response_type' => 'code',
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => 123,
+            'state' => 'state-1',
+        ])->assertRedirect();
+        $integerQuery = $this->queryParams($integerPost);
+
+        $this->assertSame('invalid_scope', $integerQuery['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $integerQuery);
+        $this->assertSame(0, OAuthAuthCode::query()->count());
+    }
+
+    public function test_missing_scope_keeps_the_read_default_for_get_and_post(): void
+    {
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $consent = $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'state' => 'state-1',
+        ]))->assertOk();
+
+        $response = $this->post('/oauth/authorize', [
+            'decision' => 'approve',
+            ...$this->consentNonceField($consent),
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'response_type' => 'code',
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'state' => 'state-1',
+        ])->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayHasKey('code', $query);
+
+        $code = OAuthAuthCode::query()
+            ->where('code_hash', hash('sha256', (string) $query['code']))
+            ->firstOrFail();
+        $this->assertSame(['read'], $code->scopes);
     }
 
     public function test_refresh_rotation_preserves_the_existing_expiry_then_uses_the_current_ttl(): void
@@ -762,9 +1269,9 @@ final class OAuthAuthorizationManagementTest extends TestCase
     {
         [$verifier, $challenge] = $this->pkce();
         $this->actingAs($actor, 'web');
-        $this->get($this->authorizeUrl($client, $challenge, $scope))->assertOk();
+        $consent = $this->get($this->authorizeUrl($client, $challenge, $scope))->assertOk();
 
-        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, $scope))
+        $response = $this->post('/oauth/authorize', $this->consentForm($consent))
             ->assertRedirect();
         $query = $this->queryParams($response);
         $this->assertArrayNotHasKey('error', $query);
@@ -796,6 +1303,38 @@ final class OAuthAuthorizationManagementTest extends TestCase
             'redirect_uris' => [$redirect],
             'token_endpoint_auth_method' => 'none',
         ])->assertStatus(201)->json();
+    }
+
+    private function assertCodeRefreshTtlChangeRejected(int $confirmedDays, int $currentDays): void
+    {
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => $confirmedDays]);
+        $client = $this->registerClient();
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+        $consent = $this->get($this->authorizeUrl($client, $challenge, 'read offline_access'))->assertOk();
+        $approved = $this->post('/oauth/authorize', $this->consentForm($consent))->assertRedirect();
+        $query = $this->queryParams($approved);
+        $this->assertArrayHasKey('code', $query);
+        $payload = [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ];
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => $currentDays]);
+        $this->postJson('/oauth/token', $payload)
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant')
+            ->assertJsonPath('error_description', 'The confirmed refresh lifetime changed before the code was exchanged.');
+        $this->assertSame(0, OAuthToken::query()->count());
+        $this->assertSame(0, PersonalAccessToken::query()->count());
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => $confirmedDays]);
+        $this->postJson('/oauth/token', $payload)->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
+        $this->assertSame(0, OAuthToken::query()->count());
+        $this->assertNotNull(OAuthChain::query()->sole()->revoked_at);
     }
 
     /** @return array{0: string, 1: string} */

@@ -88,6 +88,7 @@ final class AgentGuidePageTest extends TestCase
             __('Claude Code: one command'),
             __('Any agent: one sentence'),
             __('What happens next'),
+            __('The grant is limited to those scopes and the tools your role allows at confirmation; later role reductions still apply, while tools newly allowed by a role expansion require a new authorization. You can revoke it at any time.'),
             __('This connection guide contains no account data and is safe to share.'),
             'id="claude-command"',
             'id="agent-prompt"',
@@ -96,6 +97,10 @@ final class AgentGuidePageTest extends TestCase
         ] as $needle) {
             $this->assertStringContainsString($needle, $public, $needle.' is missing on /agent-connect');
             $this->assertStringContainsString($needle, $guide, $needle.' is missing on /admin/agent-guide');
+        }
+
+        foreach ([$public, $guide] as $content) {
+            $this->assertStringNotContainsString('角色变化会在后续使用时生效', $content);
         }
     }
 

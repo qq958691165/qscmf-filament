@@ -119,6 +119,7 @@
 
             <form method="POST" action="{{ $action }}">
                 @csrf
+                <input type="hidden" name="consent_nonce" value="{{ $consentNonce }}">
                 <input type="hidden" name="client_id" value="{{ $clientId }}">
                 <input type="hidden" name="redirect_uri" value="{{ $redirectUri }}">
                 <input type="hidden" name="response_type" value="code">

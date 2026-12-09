@@ -28,6 +28,7 @@ Route::middleware('web')->group(function () use ($prefix, $authorizeLimit): void
 
     Route::post($prefix.'/authorize', [AuthorizeController::class, 'submit'])
         ->middleware(['throttle:'.$authorizeLimit, SetUpCmfPanel::class, Authenticate::class])
+        ->block(10, 10)
         ->name('cmf-agent.oauth.authorize.submit');
 });
 

@@ -4,16 +4,23 @@ declare(strict_types=1);
 
 namespace Quansitech\Cmf\Agent\Tests\Feature;
 
+use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Database\QueryException;
+use Illuminate\Http\Request as HttpRequest;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Testing\TestResponse;
 use Laravel\Sanctum\PersonalAccessToken;
 use Laravel\Sanctum\SanctumServiceProvider;
 use Livewire\Livewire;
+use Packstub\Agents\Facades\Agents;
 use Quansitech\Cmf\Agent\AgentPlugin;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthAuthCode;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker;
 use Quansitech\Cmf\Agent\OAuth\OAuthIssuer;
@@ -222,6 +229,35 @@ final class OAuthMysqlConcurrencyTest extends TestCase
         $this->assertRefreshCannotResurrect($issued['client'], $rotated['refresh_token'], $chainId);
     }
 
+    public function test_mysql_oauth_losing_refresh_grant_permanently_revokes_existing_chain(): void
+    {
+        $this->configureMysql();
+        $issued = $this->issueToken();
+        $chainId = (string) $issued['chain']->chain_id;
+        $client = OAuthClient::query()->where('client_id', $issued['client']['client_id'])->firstOrFail();
+        $client->forceFill(['grant_types' => ['authorization_code']])->save();
+
+        $this->refresh($issued['client'], $issued['refresh'])
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'unauthorized_client');
+
+        $this->assertGrantEnded($chainId);
+        $client->forceFill(['grant_types' => ['authorization_code', 'refresh_token']])->save();
+
+        $this->refresh($issued['client'], $issued['refresh'])
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+
+        $this->assertGrantEnded($chainId);
+        $this->assertSame(1, OAuthToken::query()->where('chain_id', $chainId)->count());
+        $this->trace('refresh_grant_removal_revoked_existing_chain', [
+            'first_error' => 'unauthorized_client',
+            'after_restore' => 'invalid_grant',
+            'oauth_rows' => 1,
+            'live_pats' => 0,
+        ]);
+    }
+
     public function test_mysql_oauth_migrations_backfill_null_refresh_and_enforce_binary_user_type(): void
     {
         $this->configureMysql(runLatestMigrations: false);
@@ -423,7 +459,7 @@ final class OAuthMysqlConcurrencyTest extends TestCase
         $challenge = Pkce::challenge($verifier);
         $this->actingAs($actor, 'web');
 
-        $this->get('/oauth/authorize?'.http_build_query([
+        $consent = $this->get('/oauth/authorize?'.http_build_query([
             'response_type' => 'code',
             'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0],
@@ -439,6 +475,7 @@ final class OAuthMysqlConcurrencyTest extends TestCase
 
         $expanded = $this->post('/oauth/authorize', [
             'decision' => 'approve',
+            ...$this->consentNonceField($consent),
             'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0],
             'response_type' => 'code',
@@ -589,6 +626,308 @@ final class OAuthMysqlConcurrencyTest extends TestCase
         }
     }
 
+    public function test_mysql_oauth_concurrent_pending_submit_consumes_exactly_once(): void
+    {
+        if (! function_exists('pcntl_fork')) {
+            $this->markTestSkipped('pcntl is required for the concurrent consent process test.');
+        }
+
+        $this->configureMysql();
+
+        $prefix = sys_get_temp_dir().'/agent-oauth-consent-'.bin2hex(random_bytes(8));
+        $sessionPath = $prefix.'-sessions';
+        $cachePath = $prefix.'-cache';
+        mkdir($sessionPath, 0777, true);
+        mkdir($cachePath, 0777, true);
+
+        config([
+            'app.debug' => true,
+            'session.driver' => 'file',
+            'session.files' => $sessionPath,
+            'session.block' => false,
+            'cache.default' => 'file',
+            'cache.stores.file.path' => $cachePath,
+            'cache.stores.file.lock_path' => $cachePath,
+        ]);
+        $this->app['session']->forgetDrivers();
+        $this->app['cache']->forgetDriver('file');
+
+        $actor = $this->createActor('concurrent-consent');
+        $client = $this->registerClient('Concurrent Consent Client', 'https://concurrent-consent.example.test/callback');
+        $verifier = Pkce::random(50);
+        $challenge = Pkce::challenge($verifier);
+        $this->app['auth']->guard('web')->login($actor);
+        $this->app['auth']->shouldUse('web');
+
+        $consent = $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => 'read',
+            'state' => 'concurrent-state',
+        ]))->assertOk();
+
+        $cookieName = (string) config('session.cookie');
+        $rawCookie = $consent->getCookie($cookieName, false);
+        $decryptedCookie = $consent->getCookie($cookieName);
+        $this->assertNotNull($rawCookie, 'The consent GET must establish a session cookie.');
+        $this->assertNotNull($decryptedCookie, 'The session cookie must be decryptable.');
+        $sessionId = (string) $decryptedCookie->getValue();
+        $csrf = (string) $this->app['session']->token();
+        $this->assertNotSame('', $csrf);
+
+        $payload = [
+            '_token' => $csrf,
+            'decision' => 'approve',
+            ...$this->consentNonceField($consent),
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'response_type' => 'code',
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => 'read',
+            'state' => 'concurrent-state',
+        ];
+
+        DB::purge('w34_oauth_del');
+        DB::purge('w34_oauth_ref');
+        DB::setDefaultConnection('w34_oauth_del');
+
+        $readyFiles = [$prefix.'-ready-0', $prefix.'-ready-1'];
+        $startFiles = [$prefix.'-start-0', $prefix.'-start-1'];
+        $resultFiles = [$prefix.'-result-0', $prefix.'-result-1'];
+        $pids = [];
+        $children = [];
+
+        try {
+            foreach ([0, 1] as $index) {
+                $pid = pcntl_fork();
+                $this->assertNotSame(-1, $pid, 'Could not fork concurrent consent worker.');
+
+                if ($pid === 0) {
+                    try {
+                        DB::purge('w34_oauth_del');
+                        DB::purge('w34_oauth_ref');
+                        DB::setDefaultConnection('w34_oauth_del');
+                        $this->app['auth']->forgetGuards();
+                        $this->app['session']->forgetDrivers();
+                        file_put_contents($readyFiles[$index], 'ready');
+
+                        $deadline = microtime(true) + 10;
+                        while (! is_file($startFiles[$index]) && microtime(true) < $deadline) {
+                            usleep(5_000);
+                        }
+
+                        if (! is_file($startFiles[$index])) {
+                            throw new \RuntimeException('Parent did not release the consent start barrier.');
+                        }
+
+                        $request = HttpRequest::create(
+                            'http://localhost/oauth/authorize',
+                            'POST',
+                            $payload,
+                            [$cookieName => $rawCookie->getValue()],
+                            [],
+                            ['HTTP_ACCEPT' => 'text/html,application/xhtml+xml', 'REMOTE_ADDR' => '127.0.0.1'],
+                        );
+                        $kernel = $this->app->make(HttpKernel::class);
+                        $response = $kernel->handle($request);
+                        $kernel->terminate($request, $response);
+                        parse_str((string) parse_url((string) $response->headers->get('Location'), PHP_URL_QUERY), $query);
+                        file_put_contents($resultFiles[$index], json_encode([
+                            'status' => $response->getStatusCode(),
+                            'error' => $query['error'] ?? null,
+                            'has_code' => isset($query['code']),
+                        ], JSON_THROW_ON_ERROR));
+                        exit(0);
+                    } catch (\Throwable $exception) {
+                        file_put_contents($resultFiles[$index], json_encode([
+                            'status' => 500,
+                            'error' => 'worker_exception',
+                            'exception' => $exception::class,
+                        ], JSON_THROW_ON_ERROR));
+                        exit(1);
+                    }
+                }
+
+                $pids[$index] = $pid;
+                $children[] = $pid;
+            }
+
+            $this->waitForFiles($readyFiles, 10);
+            foreach ($startFiles as $file) {
+                file_put_contents($file, 'start');
+            }
+
+            foreach ($pids as $index => $pid) {
+                $status = 0;
+                pcntl_waitpid($pid, $status);
+                $this->assertTrue(pcntl_wifexited($status), 'Concurrent consent worker '.$index.' must exit normally.');
+                $this->assertSame(0, pcntl_wexitstatus($status), 'Concurrent consent worker '.$index.' failed.');
+                $children = array_values(array_diff($children, [$pid]));
+            }
+
+            $results = array_map(
+                static fn (string $file): array => json_decode((string) file_get_contents($file), true, flags: JSON_THROW_ON_ERROR),
+                $resultFiles,
+            );
+            $successes = array_values(array_filter($results, static fn (array $result): bool => ($result['has_code'] ?? false) === true));
+            $rejections = array_values(array_filter($results, static fn (array $result): bool => ($result['error'] ?? null) === 'invalid_request'));
+
+            $detail = json_encode($results, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            $this->assertCount(1, $successes, 'Exactly one concurrent request may receive a code: '.$detail);
+            $this->assertCount(1, $rejections, 'Exactly one concurrent request must lose the pending-request race: '.$detail);
+            $this->assertSame(1, OAuthAuthCode::query()->count());
+            $this->assertSame(1, OAuthChain::query()->count());
+
+            DB::purge('w34_oauth_del');
+            DB::reconnect('w34_oauth_del');
+            $this->app['auth']->forgetGuards();
+            $this->app['session']->forgetDrivers();
+            $duplicateRequest = HttpRequest::create(
+                'http://localhost/oauth/authorize',
+                'POST',
+                $payload,
+                [$cookieName => $rawCookie->getValue()],
+                [],
+                ['HTTP_ACCEPT' => 'text/html,application/xhtml+xml', 'REMOTE_ADDR' => '127.0.0.1'],
+            );
+            $kernel = $this->app->make(HttpKernel::class);
+            $duplicateResponse = $kernel->handle($duplicateRequest);
+            $kernel->terminate($duplicateRequest, $duplicateResponse);
+            parse_str((string) parse_url((string) $duplicateResponse->headers->get('Location'), PHP_URL_QUERY), $duplicateQuery);
+            $this->assertSame('invalid_request', $duplicateQuery['error'] ?? null);
+            $this->assertArrayNotHasKey('code', $duplicateQuery);
+            $this->assertSame(1, OAuthAuthCode::query()->count());
+            $this->assertSame(1, OAuthChain::query()->count());
+
+            $lock = Cache::store('file')->lock('session:'.$sessionId, 5);
+            $this->assertTrue($lock->get(), 'The session lock must be released after both requests settle.');
+            $lock->release();
+
+            $this->trace('concurrent_pending_consumed_once', [
+                'workers' => 2,
+                'successes' => count($successes),
+                'rejections' => count($rejections),
+                'codes' => OAuthAuthCode::query()->count(),
+                'chains' => OAuthChain::query()->count(),
+            ]);
+        } finally {
+            foreach ($children as $pid) {
+                if (function_exists('posix_kill')) {
+                    @posix_kill($pid, SIGKILL);
+                }
+                pcntl_waitpid($pid, $status);
+            }
+
+            foreach ([...$readyFiles, ...$startFiles, ...$resultFiles] as $file) {
+                @unlink($file);
+            }
+            app('files')->deleteDirectory($sessionPath);
+            app('files')->deleteDirectory($cachePath);
+        }
+    }
+
+    public function test_mysql_oauth_session_lock_releases_and_isolates_sessions(): void
+    {
+        $this->configureMysql();
+
+        $prefix = sys_get_temp_dir().'/agent-oauth-session-lock-'.bin2hex(random_bytes(8));
+        $sessionPath = $prefix.'-sessions';
+        $cachePath = $prefix.'-cache';
+        mkdir($sessionPath, 0777, true);
+        mkdir($cachePath, 0777, true);
+
+        config([
+            'app.debug' => true,
+            'session.driver' => 'file',
+            'session.files' => $sessionPath,
+            'session.block' => false,
+            'cache.default' => 'file',
+            'cache.stores.file.path' => $cachePath,
+            'cache.stores.file.lock_path' => $cachePath,
+        ]);
+        $this->app['session']->forgetDrivers();
+        $this->app['cache']->forgetDriver('file');
+
+        $actor = $this->createActor('session-lock');
+        $client = $this->registerClient('Session Lock Client', 'https://session-lock.example.test/callback');
+        $cookieName = (string) config('session.cookie');
+        $route = Route::getRoutes()->getByName('cmf-agent.oauth.authorize.submit');
+        $this->assertNotNull($route);
+        $defaultLockSeconds = $route->locksFor();
+        $defaultWaitSeconds = $route->waitsFor();
+
+        try {
+            $exceptionConsent = $this->consentSession($actor, $client, 'exception-state');
+            $originalAgents = Agents::getFacadeRoot();
+            Agents::swap(new class {
+                public function allows(?string $ability): bool
+                {
+                    throw new \RuntimeException('Intentional consent failure.');
+                }
+            });
+
+            try {
+                $exceptionResponse = $this->submitConsent($exceptionConsent, $cookieName);
+            } finally {
+                Agents::swap($originalAgents);
+            }
+
+            $this->assertSame(500, $exceptionResponse->getStatusCode());
+            $this->assertSessionLockIsFree($exceptionConsent['session_id']);
+
+            $retry = $this->submitConsent($exceptionConsent, $cookieName);
+            $this->assertConsentSuccess($retry);
+
+            $isolatedConsent = $this->consentSession($actor, $client, 'isolated-state-1');
+            $blockedConsent = $this->consentSession($actor, $client, 'isolated-state-2');
+            $route->block($defaultLockSeconds, 1);
+            $held = $this->holdSessionLock($isolatedConsent['session_id']);
+
+            try {
+                $independent = $this->submitConsent($blockedConsent, $cookieName);
+            } finally {
+                $held->release();
+            }
+
+            $this->assertConsentSuccess($independent);
+
+            $timeoutConsent = $this->consentSession($actor, $client, 'timeout-state');
+            $held = $this->holdSessionLock($timeoutConsent['session_id']);
+
+            try {
+                $timeoutResponse = $this->submitConsent($timeoutConsent, $cookieName);
+            } finally {
+                $held->release();
+            }
+
+            $this->assertSame(500, $timeoutResponse->getStatusCode());
+            $this->assertSessionLockIsFree($timeoutConsent['session_id']);
+
+            $timeoutRetry = $this->submitConsent($timeoutConsent, $cookieName);
+            $this->assertConsentSuccess($timeoutRetry);
+            $this->assertSame(3, OAuthAuthCode::query()->count());
+            $this->assertSame(3, OAuthChain::query()->count());
+
+            $this->trace('session_lock_released_and_isolated', [
+                'exception_status' => $exceptionResponse->getStatusCode(),
+                'timeout_status' => $timeoutResponse->getStatusCode(),
+                'codes' => OAuthAuthCode::query()->count(),
+                'chains' => OAuthChain::query()->count(),
+            ]);
+        } finally {
+            if ($route !== null) {
+                $route->block($defaultLockSeconds, $defaultWaitSeconds);
+            }
+
+            app('files')->deleteDirectory($sessionPath);
+            app('files')->deleteDirectory($cachePath);
+        }
+    }
+
     /** Use the actual Eloquent delete; the hook proves the package's deleting listener was entered. */
     private function deleteThroughModel(PersonalAccessToken $pat): void
     {
@@ -668,14 +1007,14 @@ final class OAuthMysqlConcurrencyTest extends TestCase
         $verifier = Pkce::random(50);
         $challenge = Pkce::challenge($verifier);
         $this->actingAs($actor, 'web');
-        $this->get('/oauth/authorize?'.http_build_query([
+        $consent = $this->get('/oauth/authorize?'.http_build_query([
             'response_type' => 'code', 'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0],
             'code_challenge' => $challenge, 'code_challenge_method' => 'S256',
             'scope' => $scope, 'state' => 'st',
         ]))->assertOk();
         $code = $this->post('/oauth/authorize', [
-            'decision' => 'approve', 'client_id' => $client['client_id'],
+            'decision' => 'approve', ...$this->consentNonceField($consent), 'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0], 'response_type' => 'code',
             'code_challenge' => $challenge, 'code_challenge_method' => 'S256',
             'scope' => $scope, 'state' => 'st',
@@ -758,6 +1097,100 @@ final class OAuthMysqlConcurrencyTest extends TestCase
         }
 
         $this->fail('Timed out waiting for concurrent revoke workers to reach the lock.');
+    }
+
+    /**
+     * @param  array<string, mixed>  $client
+     * @return array{
+     *   payload: array<string, mixed>,
+     *   raw_cookie: string,
+     *   session_id: string
+     * }
+     */
+    private function consentSession(TestUser $actor, array $client, string $state): array
+    {
+        $verifier = Pkce::random(50);
+        $challenge = Pkce::challenge($verifier);
+        $this->app['auth']->forgetGuards();
+        $this->app['auth']->guard('web')->login($actor);
+        $this->app['auth']->shouldUse('web');
+        $this->app['session']->forgetDrivers();
+
+        $response = $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => 'read',
+            'state' => $state,
+        ]))->assertOk();
+
+        $cookieName = (string) config('session.cookie');
+        $rawCookie = $response->getCookie($cookieName, false);
+        $decryptedCookie = $response->getCookie($cookieName);
+        $this->assertNotNull($rawCookie);
+        $this->assertNotNull($decryptedCookie);
+
+        return [
+            'payload' => [
+                '_token' => (string) $this->app['session']->token(),
+                'decision' => 'approve',
+                ...$this->consentNonceField($response),
+                'client_id' => $client['client_id'],
+                'redirect_uri' => $client['redirect_uris'][0],
+                'response_type' => 'code',
+                'code_challenge' => $challenge,
+                'code_challenge_method' => 'S256',
+                'scope' => 'read',
+                'state' => $state,
+            ],
+            'raw_cookie' => (string) $rawCookie->getValue(),
+            'session_id' => (string) $decryptedCookie->getValue(),
+        ];
+    }
+
+    /** @param array{payload: array<string, mixed>, raw_cookie: string, session_id: string} $consent */
+    private function submitConsent(array $consent, string $cookieName): \Symfony\Component\HttpFoundation\Response
+    {
+        $this->app['auth']->forgetGuards();
+        $this->app['session']->forgetDrivers();
+        $request = HttpRequest::create(
+            'http://localhost/oauth/authorize',
+            'POST',
+            $consent['payload'],
+            [$cookieName => $consent['raw_cookie']],
+            [],
+            ['HTTP_ACCEPT' => 'text/html,application/xhtml+xml', 'REMOTE_ADDR' => '127.0.0.1'],
+        );
+        $kernel = $this->app->make(HttpKernel::class);
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+
+        return $response;
+    }
+
+    private function assertSessionLockIsFree(string $sessionId): void
+    {
+        $lock = Cache::store('file')->lock('session:'.$sessionId, 5);
+        $this->assertTrue($lock->get(), 'The session lock must be released.');
+        $lock->release();
+    }
+
+    private function holdSessionLock(string $sessionId): \Illuminate\Contracts\Cache\Lock
+    {
+        $lock = Cache::store('file')->lock('session:'.$sessionId, 10);
+        $this->assertTrue($lock->get());
+
+        return $lock;
+    }
+
+    private function assertConsentSuccess(\Symfony\Component\HttpFoundation\Response $response): void
+    {
+        $this->assertSame(302, $response->getStatusCode());
+        parse_str((string) parse_url((string) $response->headers->get('Location'), PHP_URL_QUERY), $query);
+        $this->assertArrayHasKey('code', $query);
+        $this->assertArrayNotHasKey('error', $query);
     }
 
     /** @param array<string, mixed> $client */

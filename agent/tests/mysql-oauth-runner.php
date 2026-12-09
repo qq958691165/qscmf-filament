@@ -17,12 +17,15 @@ $exit = 0;
 $cases = [
     'test_mysql_oauth_delete_lock_first_serialises_refresh',
     'test_mysql_oauth_refresh_lock_first_serialises_delete',
+    'test_mysql_oauth_losing_refresh_grant_permanently_revokes_existing_chain',
     'test_mysql_oauth_migrations_backfill_null_refresh_and_enforce_binary_user_type',
     'test_mysql_oauth_binary_user_type_isolates_lists_and_revokes',
     'test_mysql_oauth_null_refresh_history_lists_rotates_and_revokes',
     'test_mysql_oauth_refresh_ttl_lifecycle_preserves_old_expiry_until_rotation',
     'test_mysql_oauth_real_http_livewire_consent_scope_list_and_revoke',
     'test_mysql_oauth_concurrent_revoke_ui_transitions_and_audits_once',
+    'test_mysql_oauth_concurrent_pending_submit_consumes_exactly_once',
+    'test_mysql_oauth_session_lock_releases_and_isolates_sessions',
 ];
 $requestedCase = $argv[3] ?? null;
 

@@ -377,7 +377,7 @@
     "Copying from the browser is unavailable here; select the text above and copy it manually.": "当前浏览器不允许自动复制，请手动选中上面的文字复制。",
     "What happens next": "接下来会发生什么",
     "The client opens this panel consent screen; sign in, check the requested read/write access, and confirm once.": "客户端会打开本面板的授权页；登录后核对请求的 read/write 范围并确认一次。",
-    "The grant is limited to those scopes and your current role; role changes take effect on later uses, and you can revoke it at any time.": "授权只受本次范围和当前角色限制；角色变化会在后续使用时生效，你也随时可以撤销。",
+    "The grant is limited to those scopes and the tools your role allows at confirmation; later role reductions still apply, while tools newly allowed by a role expansion require a new authorization. You can revoke it at any time.": "授权范围限于本次权限范围以及确认时你的角色允许的工具；之后角色收紧仍会生效，而角色放宽后新增的工具需要重新授权。你也可以随时撤销授权。",
     "This connection guide contains no account data and is safe to share.": "此接入说明不含账户数据，可以放心转发。",
     "An administrator has to enable agent access for this deployment. This link can be shared now and starts working as soon as it is on; refresh the page afterwards.": "管理员还没有为这套部署开启 Agent 接入。链接可以先转发，开启后刷新本页即可使用。",
     "This deployment needs workspace-specific connection settings": "此部署需要工作区专属接入配置",
