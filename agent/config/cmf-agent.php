@@ -157,7 +157,7 @@ return [
     |  path                          route prefix for the OAuth endpoints
     |  access_token_ttl_minutes      lifetime of the issued Sanctum token
     |  refresh_token               issue a rotating refresh token
-    |  refresh_token_ttl_days      lifetime of the refresh token
+    |  refresh_token_ttl_days      lifetime of the refresh token (default 1 day)
     |  code_ttl_seconds            lifetime of an authorization code
     |  dynamic_client_registration RFC 7591 self-service client sign-up
     |  allowed_loopback_redirects  allow http://127.0.0.1 / localhost redirects
@@ -174,7 +174,7 @@ return [
 
         'refresh_token' => true,
 
-        'refresh_token_ttl_days' => 30,
+        'refresh_token_ttl_days' => 1,
 
         'code_ttl_seconds' => 300,
 

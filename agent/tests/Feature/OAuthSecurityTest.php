@@ -226,6 +226,15 @@ final class OAuthSecurityTest extends TestCase
     /** @param  array<string, mixed>  $client */
     private function approve(array $client, string $challenge): string
     {
+        $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => 'read',
+        ]))->assertOk();
+
         $response = $this->post('/oauth/authorize', [
             'decision' => 'approve',
             'client_id' => $client['client_id'],
@@ -234,7 +243,6 @@ final class OAuthSecurityTest extends TestCase
             'code_challenge' => $challenge,
             'code_challenge_method' => 'S256',
             'scope' => 'read',
-            'tools' => ['registered_test_tool'],
         ])->assertRedirect();
 
         $location = (string) $response->headers->get('Location');

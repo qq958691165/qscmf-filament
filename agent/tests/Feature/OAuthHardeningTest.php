@@ -58,7 +58,7 @@ final class OAuthHardeningTest extends TestCase
         Gate::define(AgentPlugin::MANAGE_TOKENS, static fn (TestUser $user): bool => in_array('manage_agent_tokens', $user->abilities, true));
     }
 
-    public function test_consent_page_does_not_preselect_write_tools_and_offers_allow_all(): void
+    public function test_consent_page_has_no_tool_or_allow_all_checkboxes(): void
     {
         $client = $this->registerClient();
         $this->actingAs($this->actor(), 'web');
@@ -72,43 +72,18 @@ final class OAuthHardeningTest extends TestCase
             'scope' => 'read write',
         ]))->assertOk()->getContent();
 
-        // Read tool pre-selected, write tool NOT pre-selected.
-        $this->assertStringContainsString('value="registered_test_tool" checked', (string) $html);
-        $this->assertStringNotContainsString('value="writing_test_tool" checked', (string) $html);
-        // An explicit "allow all" opt-in is offered.
-        $this->assertStringContainsString('name="allow_all"', (string) $html);
+        $this->assertStringNotContainsString('name="tools[]"', (string) $html);
+        $this->assertStringNotContainsString('name="allow_all"', (string) $html);
+        $this->assertStringNotContainsString('type="checkbox"', (string) $html);
     }
 
-    public function test_empty_tool_selection_is_refused(): void
-    {
-        $client = $this->registerClient();
-        [, $challenge] = $this->pkce();
-        $this->actingAs($this->actor(), 'web');
-
-        $response = $this->post('/oauth/authorize', [
-            'decision' => 'approve',
-            'client_id' => $client['client_id'],
-            'redirect_uri' => $client['redirect_uris'][0],
-            'response_type' => 'code',
-            'code_challenge' => $challenge,
-            'code_challenge_method' => 'S256',
-            'scope' => 'read',
-            'tools' => [],
-            'state' => 'st',
-        ])->assertRedirect();
-
-        $query = $this->queryParams($response);
-        $this->assertSame('invalid_request', $query['error'] ?? null);
-        $this->assertArrayNotHasKey('code', $query);
-    }
-
-    public function test_allow_all_grants_only_role_permitted_tools(): void
+    public function test_one_confirmation_grants_only_role_permitted_tools_in_scope(): void
     {
         $client = $this->registerClient();
         [$verifier, $challenge] = $this->pkce();
         $this->actingAs($this->actor(), 'web');
 
-        $code = $this->approve($client, $challenge, 'read', [], true);
+        $code = $this->approve($client, $challenge, 'read');
         $token = $this->exchange($client, $code, $verifier)->assertOk();
         $access = (string) $token->json('access_token');
 
@@ -296,11 +271,18 @@ final class OAuthHardeningTest extends TestCase
         return [$verifier, Pkce::challenge($verifier)];
     }
 
-    /**
-     * @param  array<int, string>  $tools
-     */
-    private function approve(array $client, string $challenge, string $scope = 'read', array $tools = ['registered_test_tool'], bool $allowAll = false, ?string $state = 'st'): string
+    private function approve(array $client, string $challenge, string $scope = 'read', ?string $state = 'st'): string
     {
+        $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => $scope,
+            'state' => $state,
+        ]))->assertOk();
+
         $payload = [
             'decision' => 'approve',
             'client_id' => $client['client_id'],
@@ -309,16 +291,8 @@ final class OAuthHardeningTest extends TestCase
             'code_challenge' => $challenge,
             'code_challenge_method' => 'S256',
             'scope' => $scope,
-            'tools' => $tools,
+            'state' => $state,
         ];
-
-        if ($allowAll) {
-            $payload['allow_all'] = '1';
-        }
-
-        if ($state !== null) {
-            $payload['state'] = $state;
-        }
 
         $response = $this->post('/oauth/authorize', $payload)->assertRedirect();
         $query = $this->queryParams($response);

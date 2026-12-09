@@ -22,7 +22,7 @@ use Quansitech\Cmf\Agent\Tests\TestCase;
  * 1. /admin/agent-guide 路由、菜单入口与可访问性保持不变；正文改为与公开页
  *    /agent-connect 共用同一份 partial 与同一份 ConnectInstructions 视图数据。
  * 2. 两页关键内容逐项一致；维护态/租户态也随同一份数据同步降级。
- * 3. 面板页仍走登录中间件，且不暴露账户数据或工具清单（权限没有放宽）。
+ * 3. 面板页仍走登录中间件；共享正文不暴露工具清单，授权区只展示当前账号自己的数据。
  * 4. 手动令牌页彻底移除，遗留 livewire 组件与旧配置都不能把它带回来。
  */
 final class AgentGuidePageTest extends TestCase
@@ -88,7 +88,7 @@ final class AgentGuidePageTest extends TestCase
             __('Claude Code: one command'),
             __('Any agent: one sentence'),
             __('What happens next'),
-            __('This page contains no account data and is safe to share.'),
+            __('This connection guide contains no account data and is safe to share.'),
             'id="claude-command"',
             'id="agent-prompt"',
             'data-copy="claude-command"',

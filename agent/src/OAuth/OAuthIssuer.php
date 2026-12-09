@@ -32,7 +32,7 @@ use RuntimeException;
  * person is authenticated on the consent screen, then stored on the code and
  * token rows. The token endpoint itself carries no session, so resolving them
  * there would see an empty tool list; carrying them forward keeps the minted
- * token identical to what the person ticked.
+ * token identical to the confirmed read/write capabilities.
  */
 final class OAuthIssuer
 {
@@ -375,7 +375,7 @@ final class OAuthIssuer
         if ((bool) config('cmf-agent.oauth.refresh_token', true) && in_array('offline_access', $scopes, true)) {
             $refreshPlain = Pkce::random(48);
             $refreshHash = hash('sha256', $refreshPlain);
-            $refreshExpires = now()->addDays((int) config('cmf-agent.oauth.refresh_token_ttl_days', 30));
+            $refreshExpires = now()->addDays((int) config('cmf-agent.oauth.refresh_token_ttl_days', 1));
         }
 
         $row = OAuthToken::query()->create([

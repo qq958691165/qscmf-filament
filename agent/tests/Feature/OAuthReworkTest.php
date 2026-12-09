@@ -443,6 +443,16 @@ final class OAuthReworkTest extends TestCase
     /** @param  array<string, mixed>  $client */
     private function approve(array $client, string $challenge, string $scope = 'read'): string
     {
+        $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => $scope,
+            'state' => 'st',
+        ]))->assertOk();
+
         $response = $this->post('/oauth/authorize', [
             'decision' => 'approve',
             'client_id' => $client['client_id'],
@@ -451,7 +461,6 @@ final class OAuthReworkTest extends TestCase
             'code_challenge' => $challenge,
             'code_challenge_method' => 'S256',
             'scope' => $scope,
-            'tools' => ['registered_test_tool'],
             'state' => 'st',
         ])->assertRedirect();
 

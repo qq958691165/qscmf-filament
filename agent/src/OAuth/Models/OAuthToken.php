@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Quansitech\Cmf\Agent\OAuth\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Laravel\Sanctum\PersonalAccessToken;
 
 /**
  * @property string $client_id
@@ -38,6 +40,11 @@ final class OAuthToken extends Model
     public function user(): MorphTo
     {
         return $this->morphTo('user', 'user_type', 'user_id');
+    }
+
+    public function accessToken(): BelongsTo
+    {
+        return $this->belongsTo(PersonalAccessToken::class, 'access_token_id');
     }
 
     public function isRevoked(): bool

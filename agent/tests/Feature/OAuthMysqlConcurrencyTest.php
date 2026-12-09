@@ -267,11 +267,17 @@ final class OAuthMysqlConcurrencyTest extends TestCase
         $verifier = Pkce::random(50);
         $challenge = Pkce::challenge($verifier);
         $this->actingAs($actor, 'web');
+        $this->get('/oauth/authorize?'.http_build_query([
+            'response_type' => 'code', 'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge, 'code_challenge_method' => 'S256',
+            'scope' => 'read offline_access', 'state' => 'st',
+        ]))->assertOk();
         $code = $this->post('/oauth/authorize', [
             'decision' => 'approve', 'client_id' => $client['client_id'],
             'redirect_uri' => $client['redirect_uris'][0], 'response_type' => 'code',
             'code_challenge' => $challenge, 'code_challenge_method' => 'S256',
-            'scope' => 'read offline_access', 'tools' => ['registered_test_tool'], 'state' => 'st',
+            'scope' => 'read offline_access', 'state' => 'st',
         ])->assertRedirect();
         parse_str((string) parse_url((string) $code->headers->get('Location'), PHP_URL_QUERY), $query);
         $this->assertArrayHasKey('code', $query);

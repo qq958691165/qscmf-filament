@@ -1,0 +1,565 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Quansitech\Cmf\Agent\Tests\Feature;
+
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Testing\TestResponse;
+use Laravel\Sanctum\PersonalAccessToken;
+use Laravel\Sanctum\SanctumServiceProvider;
+use Livewire\Livewire;
+use Quansitech\Cmf\Agent\AgentPlugin;
+use Quansitech\Cmf\Agent\OAuth\AuthorizationRevoker;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
+use Quansitech\Cmf\Agent\OAuth\Support\Pkce;
+use Quansitech\Cmf\Agent\Pages\AgentGuide;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\RegisteredTestTool;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\RoleGatedReadTestTool;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\WritingTestTool;
+use Quansitech\Cmf\Agent\Tests\TestCase;
+
+/**
+ * Covers the single-confirmation OAuth consent and the per-user authorization
+ * management section on the authenticated Agent setup page.
+ */
+final class OAuthAuthorizationManagementTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function getPackageProviders($app): array
+    {
+        return [...parent::getPackageProviders($app), SanctumServiceProvider::class];
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        parent::defineEnvironment($app);
+
+        $app['config']->set('cmf-agent.enable_packstub_mcp', true);
+        $app['config']->set('cmf-agent.agent_access', true);
+        $app['config']->set('packstub-agents.mcp.enabled', true);
+        $app['config']->set('cmf-agent.tools', [
+            RegisteredTestTool::class,
+            WritingTestTool::class,
+            RoleGatedReadTestTool::class,
+        ]);
+        $app['config']->set('cmf-agent.oauth.enabled', true);
+        $app['config']->set('cmf-agent.oauth.dynamic_client_registration', true);
+    }
+
+    protected function defineDatabaseMigrations(): void
+    {
+        parent::defineDatabaseMigrations();
+
+        $this->loadMigrationsFrom(dirname((new \ReflectionClass(SanctumServiceProvider::class))->getFileName(), 2).'/database/migrations');
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Gate::define(AgentPlugin::MANAGE_TOKENS, static fn (TestUser $user): bool => in_array('manage_agent_tokens', $user->abilities, true));
+        Gate::define('oauth.role.gated.read', static fn (): bool => true);
+    }
+
+    public function test_consent_shows_the_current_account_scopes_and_one_confirmation(): void
+    {
+        $client = $this->registerClient();
+        $actor = $this->actor('Alice Example', 'alice@example.test', ['manage_agent_tokens', 'private-ability-marker']);
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($actor, 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read write offline_access'))
+            ->assertOk()
+            ->assertSee('Alice Example')
+            ->assertSee('alice@example.test')
+            ->assertSee(__('Read access'))
+            ->assertSee(__('Write access'))
+            ->assertSee(__('Offline access'))
+            ->assertSee(__('Permissions match your current account role and are limited by this read/write request.'), false)
+            ->assertSee(__('Write access lets this client use write tools your role allows. It cannot use read-only tools unless read access is also requested.'), false)
+            ->assertSee('name="decision" value="approve"', false)
+            ->assertSee('name="decision" value="deny"', false)
+            ->assertDontSee('name="tools[]"', false)
+            ->assertDontSee('name="allow_all"', false)
+            ->assertDontSee('type="checkbox"', false)
+            ->assertDontSee('registered_test_tool', false)
+            ->assertDontSee('writing_test_tool', false)
+            ->assertDontSee('private-ability-marker', false)
+            ->assertDontSee('value="'.$verifier.'"', false);
+    }
+
+    public function test_consent_account_identity_falls_back_without_guessing_other_fields(): void
+    {
+        $client = $this->registerClient();
+        $actor = $this->actor('', 'fallback@example.test', ['manage_agent_tokens']);
+        [, $challenge] = $this->pkce();
+        $this->actingAs($actor, 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read'))
+            ->assertOk()
+            ->assertSee(__('Current account'))
+            ->assertSee('fallback@example.test')
+            ->assertDontSee('manage_agent_tokens');
+    }
+
+    public function test_submit_cannot_expand_the_scope_of_the_consent_request(): void
+    {
+        $client = $this->registerClient();
+        [, $challenge] = $this->pkce();
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get($this->authorizeUrl($client, $challenge, 'read'))->assertOk();
+
+        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, 'read write'))
+            ->assertRedirect();
+
+        $query = $this->queryParams($response);
+        $this->assertSame('invalid_scope', $query['error'] ?? null);
+        $this->assertArrayNotHasKey('code', $query);
+        $this->assertSame(0, OAuthChain::query()->count());
+    }
+
+    public function test_read_only_scope_exposes_only_read_tools(): void
+    {
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read');
+
+        $this->assertSame([], $row->tools);
+        $this->assertContains('read', $row->abilities);
+        $this->assertNotContains('write', $row->abilities);
+
+        $this->mcp((string) $token->json('access_token'))->assertOk()
+            ->assertJsonFragment(['name' => 'registered_test_tool'])
+            ->assertJsonFragment(['name' => 'role_gated_read_test_tool'])
+            ->assertJsonMissing(['name' => 'writing_test_tool']);
+    }
+
+    public function test_write_only_scope_exposes_only_write_tools(): void
+    {
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'write');
+
+        $this->assertSame([], $row->tools);
+        $this->assertContains('write', $row->abilities);
+        $this->assertNotContains('read', $row->abilities);
+
+        $this->mcp((string) $token->json('access_token'))->assertOk()
+            ->assertJsonFragment(['name' => 'writing_test_tool'])
+            ->assertJsonMissing(['name' => 'registered_test_tool'])
+            ->assertJsonMissing(['name' => 'role_gated_read_test_tool']);
+    }
+
+    public function test_read_write_scope_exposes_both_tool_kinds(): void
+    {
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read write');
+
+        $this->assertSame([], $row->tools);
+        $this->assertContains('read', $row->abilities);
+        $this->assertContains('write', $row->abilities);
+
+        $this->mcp((string) $token->json('access_token'))->assertOk()
+            ->assertJsonFragment(['name' => 'registered_test_tool'])
+            ->assertJsonFragment(['name' => 'role_gated_read_test_tool'])
+            ->assertJsonFragment(['name' => 'writing_test_tool']);
+    }
+
+    public function test_role_changes_apply_to_an_existing_empty_tool_scope_grant(): void
+    {
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read');
+        $access = (string) $token->json('access_token');
+
+        Gate::define('oauth.role.gated.read', static fn (): bool => false);
+        $this->mcp($access)->assertOk()->assertJsonMissing(['name' => 'role_gated_read_test_tool']);
+
+        Gate::define('oauth.role.gated.read', static fn (): bool => true);
+        $this->mcp($access)->assertOk()->assertJsonFragment(['name' => 'role_gated_read_test_tool']);
+
+        Gate::define('oauth.role.gated.read', static fn (): bool => false);
+        $this->mcp($access)->assertOk()->assertJsonMissing(['name' => 'role_gated_read_test_tool']);
+    }
+
+    public function test_default_refresh_ttl_is_one_day_and_access_ttl_stays_sixty_minutes(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-09 10:00:00 UTC'));
+
+        $this->assertSame(60, (int) config('cmf-agent.oauth.access_token_ttl_minutes'));
+        $this->assertSame(1, (int) config('cmf-agent.oauth.refresh_token_ttl_days'));
+
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read offline_access');
+
+        $this->assertSame(3600, (int) $token->json('expires_in'));
+        $this->assertNotNull($row->refresh_expires_at);
+        $this->assertTrue($row->refresh_expires_at->equalTo(now()->addDay()));
+    }
+
+    public function test_refresh_token_is_absent_without_offline_access(): void
+    {
+        [$chain, $row, $token] = $this->grant($this->actor(), $this->registerClient(), 'read');
+
+        $this->assertNull($token->json('refresh_token'));
+        $this->assertNull($row->refresh_token_hash);
+        $this->assertNull($row->refresh_expires_at);
+    }
+
+    public function test_management_lists_only_current_users_active_chains_once_without_secrets(): void
+    {
+        $actor = $this->actor('List Owner', 'owner@example.test');
+        $other = $this->actor('Other Owner', 'other@example.test');
+        $alpha = $this->registerClient('Same Client', 'https://alpha.example.test/callback');
+        $beta = $this->registerClient('Same Client', 'https://beta.example.test/oauth/callback');
+        $otherClient = $this->registerClient('Other Client', 'https://other.example.test/callback');
+
+        $this->travelTo(Carbon::parse('2026-12-09 08:00:00 UTC'));
+        [$olderChain, $olderRow, $olderToken] = $this->grant($actor, $alpha, 'read offline_access');
+
+        $this->travelTo(Carbon::parse('2026-12-09 09:00:00 UTC'));
+        [$newerChain, $newerRow, $newerToken] = $this->grant($actor, $beta, 'read offline_access');
+        $newerRefresh = (string) $newerToken->json('refresh_token');
+        $this->actingAs($actor, 'web');
+        $this->refresh($beta, $newerRefresh)->assertOk();
+
+        $this->travelTo(Carbon::parse('2026-12-09 10:00:00 UTC'));
+        [$expiredChain, $expiredRow] = $this->grant($actor, $alpha, 'read');
+        OAuthToken::query()->whereKey($expiredRow->getKey())->update([
+            'expires_at' => now()->subMinute(),
+        ]);
+
+        [$revokedChain] = $this->grant($actor, $beta, 'read');
+        app(AuthorizationRevoker::class)->revokeChain($revokedChain->chain_id);
+
+        $otherChain = $this->grant($other, $otherClient, 'read')[0];
+        $manual = $actor->createToken('manual', ['read'])->accessToken;
+
+        $this->actingAs($actor, 'web');
+        $response = $this->get('/admin/agent-guide')->assertOk();
+
+        $response->assertSee(__('Authorized clients'), false)
+            ->assertSee('Same Client')
+            ->assertSee('beta.example.test')
+            ->assertSee('alpha.example.test')
+            ->assertSee($newerChain->created_at->format('Y-m-d H:i'))
+            ->assertSee($olderChain->created_at->format('Y-m-d H:i'))
+            ->assertSeeInOrder(['beta.example.test', 'alpha.example.test'])
+            ->assertDontSee($olderChain->chain_id)
+            ->assertDontSee($newerChain->chain_id)
+            ->assertDontSee($expiredChain->chain_id)
+            ->assertDontSee($revokedChain->chain_id)
+            ->assertDontSee((string) $olderToken->json('access_token'))
+            ->assertDontSee((string) $newerToken->json('access_token'))
+            ->assertDontSee('other.example.test')
+            ->assertDontSee((string) $otherChain->chain_id)
+            ->assertDontSee('>'.$manual->getKey().'<', false);
+
+        $this->assertSame(
+            1,
+            OAuthChain::query()->whereKey($newerChain->getKey())->count(),
+            'Rotation must still be represented by exactly one chain row.',
+        );
+    }
+
+    public function test_management_keeps_a_chain_alive_for_a_valid_refresh_token_after_access_expiry(): void
+    {
+        $actor = $this->actor();
+        [$chain, $row] = $this->grant($actor, $this->registerClient(), 'read offline_access');
+        OAuthToken::query()->whereKey($row->getKey())->update([
+            'expires_at' => now()->subMinute(),
+        ]);
+        PersonalAccessToken::query()->whereKey($row->access_token_id)->update([
+            'expires_at' => now()->subMinute(),
+        ]);
+
+        $this->actingAs($actor, 'web');
+        $this->get('/admin/agent-guide')
+            ->assertOk()
+            ->assertSee(__('Authorized clients'), false)
+            ->assertSee('client.test');
+    }
+
+    public function test_management_uses_safe_client_name_fallback(): void
+    {
+        $actor = $this->actor();
+        $client = OAuthClient::query()->create([
+            'client_id' => 'blank-name-client',
+            'name' => '',
+            'secret_hash' => null,
+            'redirect_uris' => ['https://fallback.example.test/callback'],
+            'grant_types' => ['authorization_code', 'refresh_token'],
+            'token_endpoint_auth_method' => 'none',
+            'is_first_party' => false,
+        ]);
+
+        $this->grant($actor, ['client_id' => 'blank-name-client', 'redirect_uris' => $client->redirect_uris]);
+        $this->actingAs($actor, 'web');
+
+        $this->get('/admin/agent-guide')
+            ->assertOk()
+            ->assertSee(__('Unknown client'))
+            ->assertSee('fallback.example.test');
+    }
+
+    public function test_management_empty_state_is_explicit(): void
+    {
+        $this->actingAs($this->actor(), 'web');
+
+        $this->get('/admin/agent-guide')
+            ->assertOk()
+            ->assertSee(__('No authorized clients'), false)
+            ->assertSee(__('Clients you authorize through OAuth will appear here. You can revoke one at any time.'), false);
+    }
+
+    public function test_revoke_removes_the_chain_and_revokes_every_rotation_and_pat(): void
+    {
+        $actor = $this->actor();
+        $client = $this->registerClient();
+        [$chain, $firstRow, $firstToken] = $this->grant($actor, $client, 'read offline_access');
+        $firstRefresh = (string) $firstToken->json('refresh_token');
+        $this->actingAs($actor, 'web');
+        $rotated = $this->refresh($client, $firstRefresh)->assertOk();
+        $secondAccess = (string) $rotated->json('access_token');
+        $secondRefresh = (string) $rotated->json('refresh_token');
+        $rows = OAuthToken::query()->where('chain_id', $chain->chain_id)->orderBy('id')->get();
+        $this->assertCount(2, $rows);
+        $patIds = $rows->pluck('access_token_id')->map(static fn ($id): int => (int) $id)->all();
+        $manual = $actor->createToken('manual', ['read'])->accessToken;
+
+        $management = Livewire::test(AgentGuide::class)
+            ->assertTableActionExists('revoke', null, $chain)
+            ->mountTableAction('revoke', $chain);
+
+        $this->assertFalse($chain->fresh()->isRevoked());
+        $management->callMountedTableAction();
+
+        $this->assertTrue($chain->fresh()->isRevoked());
+        $this->assertSame(0, OAuthToken::query()->where('chain_id', $chain->chain_id)->whereNull('revoked_at')->count());
+        foreach ($patIds as $id) {
+            $this->assertNull(PersonalAccessToken::query()->find($id));
+        }
+        $this->assertNotNull(PersonalAccessToken::query()->find($manual->getKey()));
+        $this->assertSame(1, DB::table('cmf_agent_oauth_events')->where('type', 'revoke_ui')->count());
+
+        $this->mcp($secondAccess)->assertUnauthorized();
+        $this->refresh($client, $secondRefresh)->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
+        $this->actingAs($actor, 'web');
+        $this->get('/admin/agent-guide')->assertOk()->assertDontSee($chain->chain_id);
+
+        Livewire::test(AgentGuide::class)->call('revokeAuthorization', (int) $chain->getKey());
+        $this->assertSame(1, DB::table('cmf_agent_oauth_events')->where('type', 'revoke_ui')->count());
+    }
+
+    public function test_cross_user_and_forged_revocations_have_no_effect(): void
+    {
+        $owner = $this->actor('Owner', 'owner@example.test');
+        $intruder = $this->actor('Intruder', 'intruder@example.test');
+        [$chain, $row] = $this->grant($owner, $this->registerClient(), 'read offline_access');
+        $pat = PersonalAccessToken::query()->findOrFail($row->access_token_id);
+
+        $this->actingAs($intruder, 'web');
+        Livewire::test(AgentGuide::class)->call('revokeAuthorization', (int) $chain->getKey());
+        Livewire::test(AgentGuide::class)->call('revokeAuthorization', 999999);
+
+        $this->assertFalse($chain->fresh()->isRevoked());
+        $this->assertNotNull(PersonalAccessToken::query()->find($pat->getKey()));
+        $this->assertSame(0, DB::table('cmf_agent_oauth_events')->where('type', 'revoke_ui')->count());
+    }
+
+    public function test_oauth_disabled_still_shows_and_revokes_existing_authorizations(): void
+    {
+        $actor = $this->actor();
+        [$chain] = $this->grant($actor, $this->registerClient(), 'read offline_access');
+        config(['cmf-agent.oauth.enabled' => false]);
+
+        $this->actingAs($actor, 'web');
+        $this->get('/admin/agent-guide')
+            ->assertOk()
+            ->assertSee(__('Authorized clients'), false)
+            ->assertSee('client.test');
+
+        Livewire::test(AgentGuide::class)->call('revokeAuthorization', (int) $chain->getKey());
+        $this->assertTrue($chain->fresh()->isRevoked());
+    }
+
+    public function test_missing_oauth_tables_degrade_without_breaking_the_guide(): void
+    {
+        $this->actingAs($this->actor(), 'web');
+
+        foreach (['cmf_agent_oauth_events', 'cmf_agent_oauth_tokens', 'cmf_agent_oauth_codes', 'cmf_agent_oauth_clients', 'cmf_agent_oauth_chains'] as $table) {
+            Schema::dropIfExists($table);
+        }
+
+        $this->get('/admin/agent-guide')
+            ->assertOk()
+            ->assertSee(__('Agent connection guide'), false)
+            ->assertSee(__('Authorized clients are unavailable until the OAuth database tables are installed.'), false);
+    }
+
+    public function test_public_connect_page_contains_no_authorization_or_account_data(): void
+    {
+        $actor = $this->actor('Private Owner', 'private-owner@example.test');
+        [$chain] = $this->grant($actor, $this->registerClient('Private Client', 'https://private.example.test/cb'), 'read');
+
+        $this->get('/agent-connect')
+            ->assertOk()
+            ->assertDontSee(__('Authorized clients'), false)
+            ->assertDontSee('Private Client')
+            ->assertDontSee('private.example.test')
+            ->assertDontSee('private-owner@example.test')
+            ->assertDontSee($chain->chain_id);
+    }
+
+    public function test_oauth_chain_has_the_user_lookup_index(): void
+    {
+        $indexes = collect(Schema::getIndexes('cmf_agent_oauth_chains'));
+
+        $this->assertTrue($indexes->contains(
+            static fn (array $index): bool => $index['columns'] === ['user_type', 'user_id'],
+        ));
+    }
+
+    public function test_user_lookup_index_migration_skips_an_equivalent_existing_index(): void
+    {
+        Schema::table('cmf_agent_oauth_chains', function (Blueprint $table): void {
+            $table->dropIndex('cmf_agent_oauth_chains_user_type_user_id_index');
+            $table->index(['user_type', 'user_id'], 'host_existing_user_lookup');
+        });
+
+        $migration = require __DIR__.'/../../database/migrations/2026_12_13_000001_add_user_lookup_index_to_cmf_agent_oauth_chains.php';
+        $migration->up();
+
+        $matching = collect(Schema::getIndexes('cmf_agent_oauth_chains'))
+            ->filter(static fn (array $index): bool => $index['columns'] === ['user_type', 'user_id']);
+        $this->assertCount(1, $matching);
+        $this->assertSame('host_existing_user_lookup', $matching->first()['name']);
+
+        $migration->down();
+        $this->assertTrue(Schema::hasIndex('cmf_agent_oauth_chains', 'host_existing_user_lookup'));
+    }
+
+    /** @return array{0: OAuthChain, 1: OAuthToken, 2: TestResponse} */
+    private function grant(TestUser $actor, array $client, string $scope = 'read'): array
+    {
+        [$verifier, $challenge] = $this->pkce();
+        $this->actingAs($actor, 'web');
+        $this->get($this->authorizeUrl($client, $challenge, $scope))->assertOk();
+
+        $response = $this->post('/oauth/authorize', $this->approvalPayload($client, $challenge, $scope))
+            ->assertRedirect();
+        $query = $this->queryParams($response);
+        $this->assertArrayNotHasKey('error', $query);
+        $this->assertArrayHasKey('code', $query);
+
+        $token = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $client['client_id'],
+            'code' => (string) $query['code'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_verifier' => $verifier,
+        ])->assertOk();
+
+        $row = OAuthToken::query()
+            ->where('user_id', $actor->getKey())
+            ->where('user_type', $actor->getMorphClass())
+            ->latest('id')
+            ->firstOrFail();
+        $chain = OAuthChain::query()->where('chain_id', $row->chain_id)->firstOrFail();
+
+        return [$chain, $row, $token];
+    }
+
+    /** @return array<string, mixed> */
+    private function registerClient(string $name = 'Test Client', string $redirect = 'https://client.test/callback'): array
+    {
+        return $this->postJson('/oauth/register', [
+            'client_name' => $name,
+            'redirect_uris' => [$redirect],
+            'token_endpoint_auth_method' => 'none',
+        ])->assertStatus(201)->json();
+    }
+
+    /** @return array{0: string, 1: string} */
+    private function pkce(): array
+    {
+        $verifier = Pkce::random(50);
+
+        return [$verifier, Pkce::challenge($verifier)];
+    }
+
+    private function authorizeUrl(array $client, string $challenge, string $scope, ?string $state = 'state-1'): string
+    {
+        return '/oauth/authorize?'.http_build_query(array_filter([
+            'response_type' => 'code',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => $scope,
+            'state' => $state,
+        ], static fn ($value): bool => $value !== null));
+    }
+
+    /** @return array<string, mixed> */
+    private function approvalPayload(array $client, string $challenge, string $scope): array
+    {
+        return [
+            'decision' => 'approve',
+            'client_id' => $client['client_id'],
+            'redirect_uri' => $client['redirect_uris'][0],
+            'response_type' => 'code',
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'scope' => $scope,
+            'state' => 'state-1',
+        ];
+    }
+
+    /** @return array<string, string> */
+    private function queryParams(TestResponse $response): array
+    {
+        parse_str((string) parse_url((string) $response->headers->get('Location'), PHP_URL_QUERY), $query);
+
+        return $query;
+    }
+
+    /** @param list<string> $abilities */
+    private function actor(string $name = 'Test Actor', string $email = 'actor@example.test', array $abilities = ['manage_agent_tokens']): TestUser
+    {
+        return TestUser::query()->create([
+            'name' => $name,
+            'email' => $email,
+            'password' => 'test-only',
+            'abilities' => $abilities,
+        ]);
+    }
+
+    private function refresh(array $client, string $refreshToken): TestResponse
+    {
+        return $this->postJson('/oauth/token', [
+            'grant_type' => 'refresh_token',
+            'client_id' => $client['client_id'],
+            'refresh_token' => $refreshToken,
+        ]);
+    }
+
+    private function mcp(string $token): TestResponse
+    {
+        $this->app['auth']->forgetGuards();
+        $this->flushSession();
+
+        return $this->postJson('/mcp', [
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => 'tools/list',
+            'params' => [],
+        ], [
+            'Accept' => 'application/json, text/event-stream',
+            'Authorization' => 'Bearer '.$token,
+        ]);
+    }
+}

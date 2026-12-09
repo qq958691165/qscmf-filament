@@ -63,9 +63,12 @@ final class OAuthFlowTest extends TestCase
 
         $this->get($this->authorizeUrl($client, $challenge, 'read offline_access', 'state-123'))
             ->assertOk()
-            ->assertSee('registered_test_tool');
+            ->assertSee('Test actor')
+            ->assertSee('actor@example.test')
+            ->assertSee(__('Read access'), false)
+            ->assertDontSee('registered_test_tool');
 
-        $code = $this->approve($client, $challenge, ['registered_test_tool'], 'read offline_access', 'state-123');
+        $code = $this->approve($client, $challenge, 'read offline_access', 'state-123');
 
         $token = $this->exchange($client, $code, $verifier);
         $token->assertOk()
@@ -105,7 +108,7 @@ final class OAuthFlowTest extends TestCase
         [$verifier, $challenge] = $this->pkce();
         $this->actingAs($this->actor(), 'web');
 
-        $code = $this->approve($client, $challenge, ['registered_test_tool'], 'read', 'st');
+        $code = $this->approve($client, $challenge, 'read', 'st');
 
         $first = $this->exchange($client, $code, $verifier)->assertOk();
         $access = (string) $first->json('access_token');
@@ -146,7 +149,7 @@ final class OAuthFlowTest extends TestCase
         [$verifier, $challenge] = $this->pkce();
         $this->actingAs($this->actor(), 'web');
 
-        $code = $this->approve($client, $challenge, ['registered_test_tool'], 'read', null);
+        $code = $this->approve($client, $challenge, 'read', null);
         $token = $this->exchange($client, $code, $verifier)->assertOk();
 
         $this->assertNull($token->json('refresh_token'));
@@ -171,7 +174,7 @@ final class OAuthFlowTest extends TestCase
 
     /**
      * 授权同意页是模块自带视图：文案走 resources/lang/zh_CN.json 中文化，
-     * 但提交的 scope / decision / allow_all / tools 必须还是协议原值。
+     * 但提交的 scope / decision 必须还是协议原值。
      */
     public function test_consent_screen_is_chinese_while_the_form_values_stay_protocol_values(): void
     {
@@ -186,16 +189,16 @@ final class OAuthFlowTest extends TestCase
             ->assertSee(__('read scope'), false)
             ->assertSee(__('write scope'), false)
             ->assertSee(__('offline access scope'), false)
-            ->assertSee(__('Read-only tools this client may use'), false)
-            ->assertSee(__('Write tools'), false)
-            ->assertSee(__('Allow every tool my role permits'), false)
+            ->assertSee(__('Read access'), false)
+            ->assertSee(__('Write access'), false)
+            ->assertSee(__('Offline access'), false)
             ->assertSee(__('Deny'), false)
             ->assertSee(__('Authorize'), false)
             // 协议字段不翻译：隐藏域与决策按钮仍是原值。
             ->assertSee('name="scope" value="read write offline_access"', false)
             ->assertSee('name="decision" value="approve"', false)
-            ->assertSee('name="allow_all" value="1"', false)
-            ->assertSee('name="tools[]" value="registered_test_tool"', false);
+            ->assertDontSee('name="allow_all"', false)
+            ->assertDontSee('name="tools[]"', false);
     }
 
     /** @return array<string, mixed> */
@@ -237,12 +240,11 @@ final class OAuthFlowTest extends TestCase
         return '/oauth/authorize?'.http_build_query($query);
     }
 
-    /**
-     * @param  array<string, mixed>  $client
-     * @param  array<int, string>  $tools
-     */
-    private function approve(array $client, string $challenge, array $tools, string $scope, ?string $state): string
+    /** @param  array<string, mixed>  $client */
+    private function approve(array $client, string $challenge, string $scope, ?string $state): string
     {
+        $this->get($this->authorizeUrl($client, $challenge, $scope, $state))->assertOk();
+
         $payload = [
             'decision' => 'approve',
             'client_id' => $client['client_id'],
@@ -251,12 +253,8 @@ final class OAuthFlowTest extends TestCase
             'code_challenge' => $challenge,
             'code_challenge_method' => 'S256',
             'scope' => $scope,
-            'tools' => $tools,
+            'state' => $state,
         ];
-
-        if ($state !== null) {
-            $payload['state'] = $state;
-        }
 
         $response = $this->post('/oauth/authorize', $payload)->assertRedirect();
         $location = (string) $response->headers->get('Location');

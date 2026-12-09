@@ -91,7 +91,7 @@ final class ConnectInstructions
     public static function agentPrompt(): string
     {
         return trans(
-            'Please add :url as an HTTP MCP server and connect with the OAuth authorization code flow (PKCE). When a sign-in or tool selection page opens, let me complete it. Once the grant is done, list the tools you were allowed to use so we can confirm the connection works. If this client cannot add a server like that, tell me which settings screen to use instead.',
+            'Please add :url as an HTTP MCP server and connect with the OAuth authorization code flow (PKCE). When the consent page opens, let me check the requested read/write access and confirm once. Once the grant is done, list the tools you were allowed to use so we can confirm the connection works. If this client cannot add a server like that, tell me which settings screen to use instead.',
             ['url' => self::mcpUrl()],
             'zh_CN',
         );

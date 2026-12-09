@@ -75,13 +75,13 @@
         <section class="card">
             <h2>{{ __('What happens next') }}</h2>
             <ul>
-                <li>{{ __('The client opens this panel consent screen; sign in and tick the tools it may use.') }}</li>
-                <li>{{ __('The grant is limited to those tools and your role, and you can revoke it at any time.') }}</li>
+                <li>{{ __('The client opens this panel consent screen; sign in, check the requested read/write access, and confirm once.') }}</li>
+                <li>{{ __('The grant is limited to those scopes and your current role; role changes take effect on later uses, and you can revoke it at any time.') }}</li>
             </ul>
         </section>
     @endif
 
-    <footer>{{ __('This page contains no account data and is safe to share.') }}</footer>
+    <footer>{{ __('This connection guide contains no account data and is safe to share.') }}</footer>
 </div>
 
 <script>
