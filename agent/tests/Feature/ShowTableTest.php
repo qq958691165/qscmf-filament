@@ -33,6 +33,8 @@ use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\AdminPanelProvider;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\AgentTablePanelProvider;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\CustomAgentServer;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\CustomCmfAgentServer;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\WritingTestTool;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\StandaloneMcpServer;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\BootWriteTool;
 use Quansitech\Cmf\Agent\Tests\TestCase;
@@ -121,6 +123,21 @@ final class ShowTableTest extends TestCase
             ->assertOk()->assertJsonPath('result.isError', true)
             ->assertJsonPath('result.content.0.text', '工具执行失败。');
         $this->assertSame('工具执行失败。', AgentToolCall::query()->where('tool', 'show-table')->sole()->error);
+    }
+
+    public function test_custom_server_does_not_apply_the_fixed_entry_point_token_bypass_to_cmf_write_tools(): void
+    {
+        $actor = $this->actor();
+        $token = $actor->createToken('Read', ['read'])->plainTextToken;
+        Agents::useTools([WritingTestTool::class]);
+        Mcp::web('/custom-cmf-mcp', CustomCmfAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-cmf-mcp';
+
+        $names = collect($this->listRegisteredTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
+        $this->assertNotContains('writing_test_tool', $names);
+        $this->callRegisteredTool($token, 'writing_test_tool')->assertStatus(400)
+            ->assertJsonPath('error.message', 'Tool [writing_test_tool] not found.');
+        $this->assertSame('Visible actor', $actor->fresh()->name);
     }
 
     public function test_boot_registered_write_tool_preserves_metadata_and_receives_the_mcp_request(): void

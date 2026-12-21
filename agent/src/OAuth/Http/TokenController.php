@@ -68,8 +68,8 @@ final class TokenController
         }
 
         $row = $this->issuer->findDeviceCode($deviceCode);
-        if ($row === null) {
-            throw new OAuthException('invalid_grant', 'The device code is invalid.');
+        if ($row === null || $row->client_id !== $client->client_id) {
+            throw new OAuthException('invalid_grant', 'The device code is invalid for this client.');
         }
 
         $status = $this->issuer->devicePollStatus($row);

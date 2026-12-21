@@ -11,6 +11,7 @@ use Laravel\Mcp\Server\ToolInvoker;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
 use Quansitech\Cmf\Agent\Support\CmfAgentToolCatalog;
+use Quansitech\Cmf\Agent\Support\CmfToolInvocation;
 
 final class CmfCallTool extends SystemTool
 {
@@ -81,10 +82,10 @@ final class CmfCallTool extends SystemTool
         $container->instance('mcp.request', new Request($arguments));
 
         try {
-            $invoked = (new ToolInvoker)->invoke($tool, new JsonRpcRequest(1, 'tools/call', [
+            $invoked = CmfToolInvocation::run(fn () => (new ToolInvoker)->invoke($tool, new JsonRpcRequest(1, 'tools/call', [
                 'name' => $name,
                 'arguments' => $arguments,
-            ]));
+            ])));
         } finally {
             if ($previous instanceof Request) {
                 $container->instance('mcp.request', $previous);

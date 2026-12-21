@@ -17,6 +17,7 @@ use Laravel\Sanctum\SanctumServiceProvider;
 use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthDeviceCode;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\OAuth\OAuthException;
 use Quansitech\Cmf\Agent\OAuth\OAuthIssuer;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
@@ -107,6 +108,11 @@ final class DeviceAuthorizationFlowTest extends TestCase
 
         $access = (string) $token->json('access_token');
         $refresh = (string) $token->json('refresh_token');
+        $initialPat = PersonalAccessToken::findToken($access);
+        $this->assertNotNull($initialPat);
+        $this->assertNotContains('confirmed_refresh:1', $initialPat->abilities);
+        $initialOAuth = OAuthToken::query()->where('access_token_id', $initialPat->getKey())->sole();
+        $this->assertNotContains('confirmed_refresh:1', $initialOAuth->abilities);
         $this->assertStringContainsString('read', (string) $token->json('scope'));
 
         // The token is an ordinary CMF agent token: realtime tool list, calls work.
@@ -130,6 +136,11 @@ final class DeviceAuthorizationFlowTest extends TestCase
 
         $access2 = (string) $rotated->json('access_token');
         $this->assertNotSame($access, $access2);
+        $rotatedPat = PersonalAccessToken::findToken($access2);
+        $this->assertNotNull($rotatedPat);
+        $this->assertNotContains('confirmed_refresh:1', $rotatedPat->abilities);
+        $rotatedOAuth = OAuthToken::query()->where('access_token_id', $rotatedPat->getKey())->sole();
+        $this->assertNotContains('confirmed_refresh:1', $rotatedOAuth->abilities);
         $this->listMcpTools($access)->assertUnauthorized();
         $this->listMcpTools($access2)->assertOk();
 
@@ -334,6 +345,46 @@ final class DeviceAuthorizationFlowTest extends TestCase
         $this->post('/oauth/device', ['user_code' => $used['user_code'], 'decision' => 'approve'])
             ->assertRedirect()
             ->assertSessionHasErrors('user_code');
+    }
+
+    public function test_device_exchange_rejects_a_changed_confirmed_refresh_lifetime(): void
+    {
+        $client = $this->deviceOnlyClient();
+        $device = $this->startDevice($client);
+        $this->actingAs($this->actor(), 'web')
+            ->post('/oauth/device', ['user_code' => $device['user_code'], 'decision' => 'approve'])
+            ->assertRedirect();
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 2]);
+        $this->poll($client, $device['device_code'])
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+        $row = OAuthDeviceCode::query()->sole();
+        $this->assertNotNull($row->consumed_at);
+        $this->assertDatabaseCount('personal_access_tokens', 0);
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 1]);
+        $this->poll($client, $device['device_code'])
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+    }
+
+    public function test_another_client_cannot_poll_or_change_a_device_code(): void
+    {
+        $owner = $this->deviceOnlyClient();
+        $attacker = $this->deviceOnlyClient();
+        $device = $this->startDevice($owner);
+        $row = OAuthDeviceCode::query()->sole();
+        $before = $row->last_polled_at;
+
+        $this->poll($attacker, $device['device_code'])
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+        $this->assertSame($before?->toJSON(), $row->fresh()->last_polled_at?->toJSON());
+        $this->poll($owner, $device['device_code'])
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'authorization_pending');
+        $this->assertNotNull($row->fresh()->last_polled_at);
     }
 
     public function test_polling_faster_than_the_interval_returns_slow_down_and_records_the_poll(): void

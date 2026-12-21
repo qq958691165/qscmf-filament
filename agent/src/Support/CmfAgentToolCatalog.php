@@ -8,8 +8,10 @@ use Filament\Facades\Filament;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Support\Facades\Gate;
 use Packstub\Agents\AgentsManager;
+use Packstub\Agents\Facades\Agents;
 use Packstub\Agents\Mcp\AgentTool;
 use Quansitech\Cmf\Agent\AgentPlugin;
+use Quansitech\Cmf\Agent\CmfAgentTool;
 use Quansitech\Cmf\Agent\Mcp\Tools\SystemTool;
 use Throwable;
 
@@ -115,12 +117,20 @@ final class CmfAgentToolCatalog
     }
 
     /**
-     * 固定入口的资格：包装工具走 eligibleForEntryPoint()（只看角色，令牌形态不参与），
-     * CMF 自己的工具子类本来就不按令牌形态设限。
+     * Fixed-entry eligibility keeps business policy checks while scoping token-shape bypass
+     * to the catalog reached through the fixed CMF protocol tools.
      */
     private static function eligible(AgentTool $tool): bool
     {
-        return $tool instanceof ProtectedAgentTool ? $tool->eligibleForEntryPoint() : $tool->eligibleForRegistration();
+        if ($tool instanceof ProtectedAgentTool) {
+            return $tool->eligibleForEntryPoint();
+        }
+
+        // CMF tools use the fixed cmf_call_tool boundary: role eligibility is
+        // live, while read/write and tool:{name} abilities do not narrow it.
+        return $tool instanceof CmfAgentTool
+            ? CmfToolInvocation::run(fn (): bool => $tool->eligibleForRegistration())
+            : $tool->eligibleForRegistration();
     }
 
     private static function mayAct(): bool

@@ -135,16 +135,12 @@ final class ProtectedAgentTool extends AgentTool
     }
 
     /**
-     * 令牌层不设限：CMF 访问令牌只证明身份，工具资格每次按当前角色、租户、可用性与
-     * 业务 Policy 现算（角色层 callRefusal、执行层 Gate/Policy 都仍然生效）。
-     *
-     * 不复用被包装工具的结果，是因为 vendor 的 AgentTool::tokenRefusal() 仍按旧形态
-     * 拦截（read 令牌看不见写工具、tool:{name} 逐工具点名）；CMF 自己的工具子类也已
-     * 统一改为不设限。
+     * Only the fixed CMF entry point may bypass token-shape filtering. Custom
+     * AgentServer routes delegate to the wrapped tool's normal token checks.
      */
     public function tokenRefusal(): ?string
     {
-        return null;
+        return CmfToolInvocation::active() ? null : $this->tool()->tokenRefusal();
     }
 
     protected function callRefusal(): ?array

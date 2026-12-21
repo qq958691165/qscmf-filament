@@ -249,58 +249,81 @@ final class OAuthIssuer
     public function exchangeDeviceCode(OAuthClient $client, string $deviceCode, array $scopes, ?callable $resolveTenant = null): array
     {
         $hash = hash('sha256', $deviceCode);
-        return DB::transaction(function () use ($client, $hash, $scopes, $resolveTenant): array {
-            $row = OAuthDeviceCode::query()->where('device_code_hash', $hash)->lockForUpdate()->first();
-            if ($row === null || $row->client_id !== $client->client_id || $row->consumed_at !== null) {
-                throw new OAuthException('invalid_grant', 'The device code is invalid or has already been used.');
-            }
-            $status = $this->deviceRowStatus($row);
-            if ($status === 'access_denied') {
-                throw new OAuthException('access_denied', 'The user denied this device authorization.');
-            }
-            if ($status === 'expired_token') {
-                throw new OAuthException('expired_token', 'The device code has expired.');
-            }
-            if ($status !== 'authorized') {
-                throw new OAuthException('authorization_pending', 'The user has not approved the device yet.');
-            }
-            $userClass = (string) $row->user_type;
-            $user = $userClass !== '' && class_exists($userClass)
-                ? $userClass::query()->whereKey($row->user_id)->first()
-                : null;
-            if (! $user instanceof Model) {
-                throw new OAuthException('invalid_grant', 'The authorizing user is no longer available.');
-            }
-            if ($resolveTenant !== null) {
-                $this->assertDeviceTenantAccess($row, $user, $resolveTenant);
-            }
-            $row->consumed_at = now();
-            $row->save();
-            $chainId = $this->freshChainId();
-            OAuthChain::query()->create([
-                'chain_id' => $chainId,
-                'client_id' => $client->client_id,
-                'user_id' => $user->getKey(),
-                'user_type' => $user->getMorphClass(),
-            ]);
-            $abilities = array_values((array) ($row->abilities ?? []));
-            if ($this->willIssueRefreshToken($scopes, $client) && ! in_array(self::OFFLINE_ACCESS_ABILITY, $abilities, true)) {
-                $abilities[] = self::OFFLINE_ACCESS_ABILITY;
-            }
-            $result = $this->issueTokenFor(
-                $user,
-                $client->client_id,
-                (string) $client->name,
-                (array) ($row->scopes ?? $scopes),
-                [],
-                $abilities,
-                $chainId,
-                false,
-                $client->allowsGrant('refresh_token'),
-            );
-            $this->log('device_token', $client->client_id, (int) $user->getKey(), ['chain_id' => $chainId]);
-            return $result;
-        });
+        try {
+            return DB::transaction(function () use ($client, $hash, $scopes, $resolveTenant): array {
+                $row = OAuthDeviceCode::query()->where('device_code_hash', $hash)->lockForUpdate()->first();
+                if ($row === null || $row->client_id !== $client->client_id || $row->consumed_at !== null) {
+                    throw new OAuthException('invalid_grant', 'The device code is invalid or has already been used.');
+                }
+                $status = $this->deviceRowStatus($row);
+                if ($status === 'access_denied') {
+                    throw new OAuthException('access_denied', 'The user denied this device authorization.');
+                }
+                if ($status === 'expired_token') {
+                    throw new OAuthException('expired_token', 'The device code has expired.');
+                }
+                if ($status !== 'authorized') {
+                    throw new OAuthException('authorization_pending', 'The user has not approved the device yet.');
+                }
+                $userClass = (string) $row->user_type;
+                $user = $userClass !== '' && class_exists($userClass)
+                    ? $userClass::query()->whereKey($row->user_id)->first()
+                    : null;
+                if (! $user instanceof Model) {
+                    throw new OAuthException('invalid_grant', 'The authorizing user is no longer available.');
+                }
+                if ($resolveTenant !== null) {
+                    $this->assertDeviceTenantAccess($row, $user, $resolveTenant);
+                }
+                $row->consumed_at = now();
+                $row->save();
+                $chainId = $this->freshChainId();
+                OAuthChain::query()->create([
+                    'chain_id' => $chainId,
+                    'client_id' => $client->client_id,
+                    'user_id' => $user->getKey(),
+                    'user_type' => $user->getMorphClass(),
+                ]);
+                $confirmedTtl = null;
+                $abilities = [];
+                foreach ((array) ($row->abilities ?? []) as $ability) {
+                    if (! is_string($ability)) { continue; }
+                    if (str_starts_with($ability, self::CONFIRMED_REFRESH_PREFIX)) {
+                        $confirmedTtl = (int) substr($ability, strlen(self::CONFIRMED_REFRESH_PREFIX));
+                        continue;
+                    }
+                    $abilities[] = $ability;
+                }
+                if ($confirmedTtl !== null && $confirmedTtl !== $this->refreshTokenTtlDays()) {
+                    throw new ConfirmedRefreshPolicyChanged('');
+                }
+                if ($this->willIssueRefreshToken($scopes, $client) && ! in_array(self::OFFLINE_ACCESS_ABILITY, $abilities, true)) {
+                    $abilities[] = self::OFFLINE_ACCESS_ABILITY;
+                }
+                $result = $this->issueTokenFor(
+                    $user,
+                    $client->client_id,
+                    (string) $client->name,
+                    (array) ($row->scopes ?? $scopes),
+                    [],
+                    $abilities,
+                    $chainId,
+                    false,
+                    $client->allowsGrant('refresh_token'),
+                );
+                $this->log('device_token', $client->client_id, (int) $user->getKey(), ['chain_id' => $chainId]);
+                return $result;
+            });
+        } catch (ConfirmedRefreshPolicyChanged) {
+            // Match authorization-code exchange: a drifted promise is a hard
+            // failure, and restoring config cannot make the same code usable.
+            OAuthDeviceCode::query()
+                ->where('device_code_hash', $hash)
+                ->whereNull('consumed_at')
+                ->update(['consumed_at' => now()]);
+            $this->log('reuse_detected', $client->client_id, null, ['reason' => 'device_refresh_policy_changed']);
+            throw new OAuthException('invalid_grant', 'The confirmed refresh lifetime changed before the device code was exchanged.');
+        }
     }
 
     public static function freshUserCode(): string
