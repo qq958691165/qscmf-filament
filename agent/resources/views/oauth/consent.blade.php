@@ -67,7 +67,7 @@
                     <span class="badge">{{ __('Verified app') }}</span>
                 @endif
             </h1>
-            <p>{{ __(':client wants to access your account via :host.', ['client' => $clientName, 'host' => $redirectHost]) }}</p>
+            <p>{{ __(':client wants to access CMF as you. No password or token is needed here.', ['client' => $clientName]) }}</p>
         </header>
 
         <div class="body">
@@ -84,26 +84,15 @@
                 </div>
             </section>
 
+            {{-- 访问范围不再由用户勾选：令牌只代表“这个人”，能做什么每次按当前角色现算。
+                 这里只说明这一点和离线访问，绝不出现读写分开授权的勾选或文案。 --}}
             <section class="section" aria-labelledby="scope-heading">
-                <h2 id="scope-heading">{{ __('Requested access') }}</h2>
-                <div @class(['scope', 'off' => ! $wantsRead])>
-                    <span class="scope-icon" aria-hidden="true">R</span>
+                <h2 id="scope-heading">{{ __('What this allows') }}</h2>
+                <div class="scope">
+                    <span class="scope-icon" aria-hidden="true">A</span>
                     <div>
-                        <strong>{{ __('Read access') }}</strong>
-                        <p>{{ $wantsRead ? __('This client can use read-only tools your role allows.') : __('Read access was not requested.') }}</p>
-                    </div>
-                </div>
-                <div @class(['scope', 'write', 'off' => ! $wantsWrite])>
-                    <span class="scope-icon" aria-hidden="true">W</span>
-                    <div>
-                        <strong>{{ __('Write access') }}</strong>
-                        <p>
-                            @if ($wantsWrite)
-                                {{ __('Write access lets this client use write tools your role allows. It cannot use read-only tools unless read access is also requested.') }}
-                            @else
-                                {{ __('Write access was not requested.') }}
-                            @endif
-                        </p>
+                        <strong>{{ __('Act as you') }}</strong>
+                        <p>{{ __('The client can use the tools your role allows right now. Permissions are rechecked on every call, and a role change applies immediately without asking you again.') }}</p>
                     </div>
                 </div>
                 @if ($willIssueRefreshToken)
@@ -131,8 +120,9 @@
                 @endif
 
                 <p class="notice">
-                    {{ __('Permissions match your current account role and are limited by this read/write request.') }}
-                    {{ __('Confirmation snapshots every tool your current role allows within these scopes; later role reductions still apply, and newly allowed tools require a new authorization.') }}
+                    {{ __('Allow this client to access CMF as the signed-in user?') }}
+                    {{ __('Permissions are checked against your current role and tenant on every call. Revoking this client ends all of its tokens.') }}
+                    {{ __('Never enter a password here — sign in on this site only.') }}
                 </p>
 
                 <div class="actions">

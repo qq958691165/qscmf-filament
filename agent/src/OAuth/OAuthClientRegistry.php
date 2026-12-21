@@ -54,7 +54,7 @@ final class OAuthClientRegistry
     {
         $rawName = $meta['client_name'] ?? $meta['name'] ?? '';
         $name = is_string($rawName) ? trim($rawName) : '';
-        $redirectUris = $this->validatedRedirectUris((array) ($meta['redirect_uris'] ?? []));
+        $rawRedirectUris = (array) ($meta['redirect_uris'] ?? []);
 
         $method = $meta['token_endpoint_auth_method'] ?? 'none';
 
@@ -68,7 +68,7 @@ final class OAuthClientRegistry
             throw new InvalidArgumentException('Unsupported token_endpoint_auth_method.');
         }
 
-        $rawGrantTypes = (array) ($meta['grant_types'] ?? ['authorization_code', 'refresh_token']);
+        $rawGrantTypes = (array) ($meta['grant_types'] ?? ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code']);
 
         foreach ($rawGrantTypes as $grant) {
             if (! is_string($grant)) {
@@ -76,11 +76,14 @@ final class OAuthClientRegistry
             }
         }
 
-        $grantTypes = array_values(array_intersect($rawGrantTypes, ['authorization_code', 'refresh_token']));
+        $grantTypes = array_values(array_intersect($rawGrantTypes, ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code']));
 
-        if ($grantTypes === [] || ! in_array('authorization_code', $grantTypes, true)) {
-            throw new InvalidArgumentException('grant_types must include authorization_code.');
+        if ($grantTypes === [] || (! in_array('authorization_code', $grantTypes, true) && ! in_array('urn:ietf:params:oauth:grant-type:device_code', $grantTypes, true))) {
+            throw new InvalidArgumentException('grant_types must include authorization_code or urn:ietf:params:oauth:grant-type:device_code.');
         }
+        $redirectUris = in_array('authorization_code', $grantTypes, true)
+            ? $this->validatedRedirectUris($rawRedirectUris)
+            : [];
 
         $tenantSlug = $meta['tenant_slug'] ?? null;
 
@@ -245,7 +248,7 @@ final class OAuthClientRegistry
             'name' => (string) ($meta['name'] ?? $clientId),
             'secret_hash' => is_string($secretHash) ? $secretHash : null,
             'redirect_uris' => $redirectUris,
-            'grant_types' => array_values((array) ($meta['grant_types'] ?? ['authorization_code', 'refresh_token'])),
+            'grant_types' => array_values((array) ($meta['grant_types'] ?? ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'])),
             'token_endpoint_auth_method' => (string) ($meta['token_endpoint_auth_method'] ?? 'client_secret_basic'),
             'is_first_party' => ($meta['is_first_party'] ?? false) === true,
             'tenant_slug' => $meta['tenant_slug'] ?? null,

@@ -1,39 +1,9 @@
-{{-- 共享正文：/agent-connect 与 /admin/agent-guide 都渲染这一份，避免两处内容漂移。 --}}
+{{-- 共享正文：/agent-connect 渲染完整接入文档，/admin/agent-guide 渲染同一份并追加授权客户端表格。 --}}
 <div class="cmf-connect-content">
-    <style>
-        .cmf-connect-content h1 { color: #111827; font-size: 22px; margin: 0 0 8px; }
-        .cmf-connect-content .lead { margin: 0 0 24px; color: #4b5563; font-size: 14px; line-height: 1.6; }
-        .cmf-connect-content .card { background: #fff; color: #111827; border: 1px solid #e5e7eb; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.06); padding: 18px 20px; margin-bottom: 16px; }
-        .cmf-connect-content .card h2 { color: #111827; font-size: 15px; margin: 0 0 8px; }
-        .cmf-connect-content .card p { margin: 0 0 10px; color: #4b5563; font-size: 14px; line-height: 1.6; }
-        .cmf-connect-content .card p:last-child { margin-bottom: 0; }
-        .cmf-connect-content .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
-        .cmf-connect-content .card-head h2 { margin: 0; }
-        .cmf-connect-content .hint { font-size: 13px; }
-        .cmf-connect-content code, .cmf-connect-content pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-        .cmf-connect-content code.url { display: inline-block; background: #eef2ff; color: #3730a3; border-radius: 6px; padding: 4px 8px; font-size: 13px; word-break: break-all; }
-        .cmf-connect-content pre { background: #111827; color: #f9fafb; border-radius: 10px; padding: 12px 14px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; margin: 0; }
-        .cmf-connect-content .copy { font-size: 13px; padding: 5px 12px; border-radius: 8px; border: 1px solid #d1d5db; background: #fff; color: #374151; cursor: pointer; }
-        .cmf-connect-content .copy:hover { background: #f9fafb; }
-        .cmf-connect-content .fallback { color: #b45309; font-size: 13px; margin-top: 8px; }
-        .cmf-connect-content ul { margin: 0; padding-left: 20px; color: #4b5563; font-size: 14px; line-height: 1.7; }
-        .cmf-connect-content footer { margin-top: 24px; color: #9ca3af; font-size: 12px; text-align: center; }
-        .cmf-connect-content .notice { border-left: 3px solid #9ca3af; }
-        /* 只响应面板的 dark 祖先，不改变公开页的默认浅色外观。 */
-        .dark .cmf-connect-content h1 { color: #f9fafb; }
-        .dark .cmf-connect-content .card { background: #1f2937; color: #f9fafb; border-color: #4b5563; }
-        .dark .cmf-connect-content .card h2 { color: #f9fafb; }
-        .dark .cmf-connect-content .lead,
-        .dark .cmf-connect-content .card p,
-        .dark .cmf-connect-content ul { color: #d1d5db; }
-        .dark .cmf-connect-content code.url { background: #312e81; color: #e0e7ff; }
-        .dark .cmf-connect-content .copy { background: #374151; color: #f9fafb; border-color: #6b7280; }
-        .dark .cmf-connect-content .copy:hover { background: #4b5563; }
-        .dark .cmf-connect-content .card p.fallback { color: #fcd34d; }
-    </style>
+    @include('cmf-agent::partials.connect-guide-style')
 
     <h1>{{ __('Agent connection guide') }}</h1>
-    <p class="lead">{{ __('Copy one line below and hand it to your agent. It then connects to this assistant on its own and works as you, inside your role.') }}</p>
+    <p class="lead">{{ __('This page is the only complete integration document. Copy the prompt below to your agent, or read it yourself and run the official script. The agent acts as you, inside your current role and tenant.') }}</p>
 
     @if (! $enabled)
         <section class="card notice">
@@ -47,9 +17,32 @@
         </section>
     @else
         <section class="card">
+            <div class="card-head">
+                <h2>{{ __('Agent prompt: hand this to your agent') }}</h2>
+                <button type="button" class="copy" data-copy="agent-prompt" data-copied="{{ __('Copied') }}">{{ __('Copy') }}</button>
+            </div>
+            <p class="hint">{{ __('The prompt is strict on purpose: it forbids guessing URLs, endpoints, tool names and arguments, and it makes the agent follow this page instead.') }}</p>
+            <pre id="agent-prompt">{{ $prompt }}</pre>
+            <p class="fallback" data-fallback hidden>{{ __('Copying from the browser is unavailable here; select the text above and copy it manually.') }}</p>
+        </section>
+
+        <section class="card">
             <h2>{{ __('MCP server URL') }}</h2>
-            <p>{{ __('Point the client at this address. It is protected by OAuth, so without an authorized token it returns no data.') }}</p>
+            <p>{{ __('The only MCP endpoint. It speaks JSON-RPC over HTTP POST. Without a valid credential it answers the system tools only; business data always needs an authorized token.') }}</p>
             <p><code class="url">{{ $mcpUrl }}</code></p>
+        </section>
+
+        <section class="card">
+            <div class="card-head">
+                <h2>{{ __('Official script (recommended)') }}</h2>
+                <button type="button" class="copy" data-copy="agent-script-command" data-copied="{{ __('Copied') }}">{{ __('Copy') }}</button>
+            </div>
+            <p>{{ __('Supported environment: Python 3.10 or newer with the standard library only — no pip install, no localhost callback port. The script registers a public client, starts device authorization, prints the address and confirmation code, polls until you approve, stores the credential with owner-only permissions and then calls the system tools.') }}</p>
+            <p class="hint">{{ __('Download:') }} <a href="{{ $scriptUrl }}" download="agent-connect.py">{{ $scriptUrl }}</a></p>
+            <pre id="agent-script-command">curl -fsSL {{ $scriptUrl }} -o agent-connect.py
+python3 agent-connect.py --base-url {{ $baseUrl }}</pre>
+            <p class="fallback" data-fallback hidden>{{ __('Copying from the browser is unavailable here; select the text above and copy it manually.') }}</p>
+            <p class="hint">{{ __('Then use it for the business tools:') }} <code>python3 agent-connect.py --base-url {{ $baseUrl }} --schema &lt;tool_name&gt;</code> {{ __('or') }} <code>python3 agent-connect.py --base-url {{ $baseUrl }} --call &lt;tool_name&gt; --arguments '{...}'</code></p>
         </section>
 
         <section class="card">
@@ -63,75 +56,77 @@
         </section>
 
         <section class="card">
-            <div class="card-head">
-                <h2>{{ __('Any agent: one sentence') }}</h2>
-                <button type="button" class="copy" data-copy="agent-prompt" data-copied="{{ __('Copied') }}">{{ __('Copy') }}</button>
-            </div>
-            <p class="hint">{{ __('Paste it into the agent chat. It completes the connection and asks you to sign in when needed.') }}</p>
-            <pre id="agent-prompt">{{ $prompt }}</pre>
-            <p class="fallback" data-fallback hidden>{{ __('Copying from the browser is unavailable here; select the text above and copy it manually.') }}</p>
+            <h2>{{ __('Device authorization (RFC 8628 style)') }}</h2>
+            <ol>
+                <li>{{ __('POST') }} <code>{{ $deviceAuthorizationUrl }}</code> {{ __('with the JSON body') }} <code>{"client_id": "&lt;id&gt;", "grant_types": ["urn:ietf:params:oauth:grant-type:device_code"]}</code>. {{ __('The answer holds') }} <code>device_code</code>, <code>user_code</code>, <code>verification_uri</code>, <code>verification_uri_complete</code>, <code>expires_in</code> {{ __('and') }} <code>interval</code>.</li>
+                <li>{{ __('Show the user') }} <code>verification_uri_complete</code> {{ __('and the confirmation code') }} <code>user_code</code>. {{ __('The user opens it, signs in on this site and approves once.') }}</li>
+                <li>{{ __('Poll') }} <code>{{ $tokenUrl }}</code> {{ __('every') }} <code>interval</code> {{ __('seconds with') }} <code>{"grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code": "...", "client_id": "..."}</code>.</li>
+                <li>{{ __('The poll answers') }} <code>authorization_pending</code> {{ __('(keep waiting)') }}, <code>slow_down</code> {{ __('(wait longer)') }}, <code>access_denied</code> {{ __('(stop)') }}, <code>expired_token</code> {{ __('(start again)') }}{{ __(', or an access token with a refresh token.') }}</li>
+            </ol>
+            <p>{{ __('No localhost callback is involved, so nothing has to listen on the user machine. A public client is registered once at') }} <code>{{ $baseUrl }}/{{ trim((string) config('cmf-agent.oauth.path', 'oauth'), '/') }}/register</code> {{ __('with') }} <code>token_endpoint_auth_method: "none"</code>, {{ __('empty') }} <code>redirect_uris</code> {{ __('and the device grant in') }} <code>grant_types</code>.</p>
+            <p>{{ __('Approval page:') }} <code>{{ $verificationUrl }}</code></p>
+        </section>
+
+        <section class="card">
+            <h2>{{ __('The four fixed MCP tools') }}</h2>
+            <p>{{ __('Only these four system tools are exposed. Business tools are never registered as MCP tools, so the client always starts from the current list.') }}</p>
+            <table>
+                <tr><th>{{ __('Tool') }}</th><th>{{ __('Purpose') }}</th></tr>
+                <tr><td><code>cmf_authenticate</code></td><td>{{ __('Without a credential: how to authorize and where the device endpoints are. With one: the current connection state.') }}</td></tr>
+                <tr><td><code>cmf_list_tools</code></td><td>{{ __('Every business tool the signed-in user may call right now: name, title, description and a read-only flag. No pagination and no full schema.') }}</td></tr>
+                <tr><td><code>cmf_get_tool_schema</code></td><td>{{ __('The complete input schema of one tool, looked up by its exact name.') }}</td></tr>
+                <tr><td><code>cmf_call_tool</code></td><td>{{ __('Runs one business tool with its arguments, using that tool implementation and its own permission checks.') }}</td></tr>
+            </table>
+            <p class="hint">{{ __('Read-only is only an informational flag. Writes are not confirmed again in chat: verify current state before writing, and if a write times out or its result is unclear, read the state again before retrying.') }}</p>
+        </section>
+
+        <section class="card">
+            <h2>{{ __('Summary, schema and call examples') }}</h2>
+            <p class="hint">{{ __('The examples contain placeholders only. Send a real token in the Authorization header and never print it.') }}</p>
+            <pre>POST {{ $mcpUrl }}
+Authorization: Bearer <access token>
+Accept: application/json, text/event-stream
+Content-Type: application/json
+
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cmf_list_tools","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cmf_get_tool_schema","arguments":{"tool_name":"&lt;tool_name&gt;"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cmf_call_tool","arguments":{"tool_name":"&lt;tool_name&gt;","arguments":{"&lt;parameter&gt;":"&lt;value&gt;"}}}}</pre>
+            <p>{{ __('The list is computed live for the current user, role, tenant and business policies. It is the list of tools you may call; every call checks permission again, so a role change takes effect immediately.') }}</p>
+        </section>
+
+        <section class="card">
+            <h2>{{ __('Credentials, refresh and errors') }}</h2>
+            <ul>
+                <li>{{ __('The script stores') }} <code>access_token</code>, <code>refresh_token</code> {{ __('and') }} <code>expires_at</code> {{ __('in') }} <code>cmf-agent-credentials.json</code> {{ __('with owner-only permissions (0600). Never commit it, paste it into chat, or send it anywhere else.') }}</li>
+                <li>{{ __('Before expiry the script refreshes with') }} <code>grant_type=refresh_token</code> {{ __('at') }} <code>{{ $tokenUrl }}</code>. {{ __('Old tokens are revoked on every rotation.') }}</li>
+                <li><code>HTTP 401</code>: {{ __('the credential is missing, expired or revoked. Refresh once; if that fails, run the script again to authorize again.') }}</li>
+                <li><code>HTTP 403</code>: {{ __('the signed-in user is not allowed to do this. Do not sign in again or switch identity; ask for the required role or permission.') }}</li>
+                <li>{{ __('Revoking a client in the admin panel ends its whole token chain, including refresh tokens.') }}</li>
+                <li>{{ __('Never ask the user for a password, cookie or existing token. Authorization happens on this site.') }}</li>
+            </ul>
+        </section>
+
+        <section class="card">
+            <h2>{{ __('Expected output') }}</h2>
+            <pre>Open this URL in your browser and approve the request:
+{{ $verificationUrl }}?user_code=ABCD-EFGH
+Confirmation code: ABCD-EFGH
+Do not enter a password here. Waiting for approval...
+{"authorized":true,"tool_count":3,"next_step":"Call cmf_list_tools to read the current tool list."}
+{"count":3,"tools":[{"name":"...","title":"...","description":"...","readOnly":true}]}</pre>
+            <p>{{ __('If the browser address or the confirmation code is missing, or the script stops with a denial, an expiry or an HTTP error, report that exact message and stop. Do not invent endpoints or tool names.') }}</p>
         </section>
 
         <section class="card">
             <h2>{{ __('What happens next') }}</h2>
             <ul>
-                <li>{{ __('The client opens this panel consent screen; sign in, check the requested read/write access, and confirm once.') }}</li>
-                <li>{{ __('The grant is limited to those scopes and the tools your role allows at confirmation; later role reductions still apply, while tools newly allowed by a role expansion require a new authorization. You can revoke it at any time.') }}</li>
+                <li>{{ __('The user approves once in the browser; the client then acts as that signed-in user.') }}</li>
+                <li>{{ __('Every list, schema and call is checked again against the current role, tenant and business policy, so role changes apply immediately and there is no stale per-tool snapshot.') }}</li>
+                <li>{{ __('Revoke an authorization at any time in the admin panel; it ends every token of that client.') }}</li>
             </ul>
         </section>
     @endif
 
     <footer>{{ __('This connection guide contains no account data and is safe to share.') }}</footer>
 </div>
-
-<script>
-    (function () {
-        var root = document.currentScript ? document.currentScript.previousElementSibling : null;
-        var scope = root && root.classList && root.classList.contains('cmf-connect-content') ? root : document;
-
-        scope.querySelectorAll('[data-copy]').forEach(function (button) {
-            button.addEventListener('click', function () {
-                var target = document.getElementById(button.getAttribute('data-copy'));
-
-                if (!target) {
-                    return;
-                }
-
-                var label = button.textContent;
-                var restore = function () {
-                    window.setTimeout(function () {
-                        button.textContent = label;
-                    }, 2000);
-                };
-
-                var failed = function () {
-                    var fallback = button.closest('.card').querySelector('[data-fallback]');
-
-                    if (fallback) {
-                        fallback.hidden = false;
-                    }
-
-                    var range = document.createRange();
-                    range.selectNodeContents(target);
-                    var selection = window.getSelection();
-
-                    if (selection) {
-                        selection.removeAllRanges();
-                        selection.addRange(range);
-                    }
-                };
-
-                if (navigator.clipboard && window.isSecureContext) {
-                    navigator.clipboard.writeText(target.textContent).then(function () {
-                        button.textContent = button.dataset.copied;
-                        restore();
-                    }, failed);
-
-                    return;
-                }
-
-                failed();
-            });
-        });
-    })();
-</script>
+@include('cmf-agent::partials.connect-guide-script')

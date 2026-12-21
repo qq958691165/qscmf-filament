@@ -18,27 +18,18 @@ abstract class CmfAgentTool extends AgentTool
     }
 
     /**
-     * 令牌能力层：read 与 write 相互独立，write 不再隐含 read。
+     * 令牌层：访问令牌只证明“是谁”，不再限制“能做什么”。
      *
-     * 父类只拦截“非只读工具需要 write”；这里补齐“只读工具需要 read”，使 write-only
-     * 令牌不能调用 list/get，read-only 令牌也不能调用写工具（父类已保证）。
+     * 产品口径已取消面向用户的读写分开授权与逐工具授权：一个 CMF 访问令牌可以调用当前
+     * 用户此刻被允许的全部业务工具，权限每次都按当前角色、租户、工具可用性与业务 Policy
+     * 现算（见 CmfAgentToolCatalog 与各工具的执行层校验）。这里只把两个与令牌无关的父类
+     * 拦截挡掉：vendor 的 read 令牌看不见写工具，以及 tool:{name} 逐工具点名。
+     *
+     * 注意不能直接放行：父类 tokenRefusal() 对非只读工具还要求 write 能力，而设备授权
+     * 令牌默认不带 read/write，所以这里返回 null 是“不按令牌形态设限”，不是“不做校验”。
      */
     public function tokenRefusal(): ?string
     {
-        $refusal = parent::tokenRefusal();
-
-        if ($refusal !== null) {
-            return $refusal;
-        }
-
-        if ($this->isReadOnly()) {
-            $token = static::accessToken();
-
-            if ($token !== null && ! $token->can('read')) {
-                return '该访问令牌没有 read 权限，不能调用只读工具。';
-            }
-        }
-
         return null;
     }
 

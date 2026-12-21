@@ -178,7 +178,12 @@ final class ResourceToolsHardeningTest extends TestCase
 
         $this->assertSame('Key Holder', $recordArr['name']);
         $this->assertArrayNotHasKey('legacy_secret', $recordArr);
-        $this->assertStringNotContainsString($keyValue, (string) $response->json('result.content.0.text'));
+
+        // 键名与键值都不能出现在返回里。先解码再按原样重新编码，
+        // 避免 JSON 里的转义序列中恰好含相同数字造成误报。
+        $flat = (string) json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $this->assertStringNotContainsString('legacy_secret', $flat);
+        $this->assertStringNotContainsString('"id":'.$keyValue, $flat);
     }
 
     public function test_stringable_accessor_value_object_is_not_serialized(): void
@@ -436,7 +441,8 @@ final class ResourceToolsHardeningTest extends TestCase
             $phase2 = $this->mcpToolNames($this->listMcpTools($oldToken)->assertOk());
             $this->assertNotContains('dup-prefix_list', $phase2, 'B 不得占用已绑定给 A 的旧名称');
             $this->assertNotContains('dup-prefix_get', $phase2, 'B 不得占用已绑定给 A 的旧名称');
-            $this->callMcpTool($oldToken, 'dup-prefix_list', [])->assertStatus(400);
+            $this->callMcpTool($oldToken, 'dup-prefix_list', [])
+                ->assertOk()->assertJsonPath('result.isError', true);
 
             // 阶段 3：A 重新回来——持久绑定仍在，旧令牌用旧名仍可成功调用原资源。
             $apply($listTools);
@@ -602,7 +608,8 @@ final class ResourceToolsHardeningTest extends TestCase
             Agents::useTools(AgentPlugin::toolClasses($panel));
 
             $this->assertNotContains('dup-prefix_list', $this->mcpToolNames($this->listMcpTools($oldToken)->assertOk()), '缓存清理后旧名仍绑定 A，B 不得占用');
-            $this->callMcpTool($oldToken, 'dup-prefix_list', [])->assertStatus(400);
+            $this->callMcpTool($oldToken, 'dup-prefix_list', [])
+                ->assertOk()->assertJsonPath('result.isError', true);
         } finally {
             ResourceToolRegistry::$prefixResolver = null;
             ResourceToolRegistry::forgetNameBindings(dirname($binding));
@@ -916,43 +923,6 @@ final class ResourceToolsHardeningTest extends TestCase
         $this->grantGates();
 
         return $this->makeUser();
-    }
-
-    private function listMcpTools(string $token): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
-
-        return $this->postJson('/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
-
-    /**
-     * @param  array<string, mixed>  $arguments
-     */
-    private function callMcpTool(string $token, string $tool, array $arguments): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
-
-        return $this->postJson('/mcp', [
-            'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
-            'params' => ['name' => $tool, 'arguments' => $arguments],
-        ], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function mcpToolNames(TestResponse $response): array
-    {
-        return array_values(array_map(
-            static fn (array $tool): string => (string) ($tool['name'] ?? ''),
-            (array) $response->json('result.tools'),
-        ));
     }
 
     // ---------------------------------------------------------------------

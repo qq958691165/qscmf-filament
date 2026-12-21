@@ -23,8 +23,8 @@ use Throwable;
  *
  * 与只读的 ResourceListTool / ResourceGetTool 不同，本类**故意不带** #[IsReadOnly] 注解：
  *  - Packstub 会据此把它自动包进 ApprovableTool，聊天侧每次写入都要人工审批；
- *  - MCP 侧没有“逐次弹窗审批”的概念，护栏由 write 能力 + tool:{name} 逐工具授权 +
- *    资源/记录级 Gate + 事务并发控制共同承担。
+ *  - MCP 侧没有“逐次弹窗审批”的概念，护栏由 write 角色能力 + 资源/记录级 Gate +
+ *    事务并发控制共同承担（逐工具授权 tool:{name} 已按已确认方案取消）。
  *
  * 权限三层：
  *  - 角色层：$ability = 'write'（令牌/角色没有写能力即整类不注册）；
@@ -94,33 +94,20 @@ abstract class ResourceWriteTool extends ResourceAgentTool
     }
 
     /**
-     * MCP 侧护栏：宽令牌（未逐工具点名）不得调用写工具。
+     * MCP 侧护栏：已按已确认方案取消逐工具授权。
      *
-     * 聊天路径没有令牌（accessToken() 为 null），审批由 ApprovableTool 承担，故放行。
+     * 过去这里要求写工具只能被点名了 tool:{name} 的令牌调用（require_explicit_scope），
+     * 结果是 OAuth 令牌（默认不带 read/write，也不点名工具）永远调不到写工具，且宿主
+     * 默认配置 require_explicit_scope=true 时没有任何办法在宿主侧放开。现在写工具的资格
+     * 与只读工具一致：按当前用户的角色、租户、工具可用性与业务 Policy 每次现算——
+     *   - 角色层：$ability='write'（Agents::allows，无写能力者整类不注册）；
+     *   - 注册层：registrationAllows() 的 viewAny + create/update；
+     *   - 执行层：execute 内按模型类/记录再校验 create/update/view。
+     * 聊天路径没有令牌，审批仍由 ApprovableTool 承担。
      */
     public function tokenRefusal(): ?string
     {
-        $refusal = parent::tokenRefusal();
-
-        if ($refusal !== null) {
-            return $refusal;
-        }
-
-        if (! (bool) config('cmf-agent.resource_tools.write_tools.require_explicit_scope', true)) {
-            return null;
-        }
-
-        $token = static::accessToken();
-
-        if ($token === null) {
-            return null;
-        }
-
-        if (! static::tokenIsScoped($token)) {
-            return '该写工具需要逐工具授权的令牌（tool:{name}），未限定工具范围的令牌不得调用写工具。';
-        }
-
-        return null;
+        return parent::tokenRefusal();
     }
 
     protected function execute(Request $request): array

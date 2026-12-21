@@ -10,6 +10,7 @@ use Laravel\Mcp\Server\Tools\ToolSearch;
 use Laravel\Mcp\Server\Transport\HttpTransport;
 use Packstub\Agents\Mcp\AgentServer;
 use Packstub\Agents\Mcp\AgentTool;
+use Quansitech\Cmf\Agent\Mcp\Tools\SystemTool;
 use ReflectionClass;
 use ReflectionProperty;
 
@@ -97,8 +98,25 @@ final class ProtectServerTools
         foreach ($property->getValue($context) as $key => $entry) {
             if (is_array($entry) && $key === ToolSearch::class) {
                 $tools[$key] = self::catalog($entry);
-            } elseif (($tool = self::protect($entry)) !== null) {
-                $tools[$key] = $tool;
+
+                continue;
+            }
+
+            $protected = self::protect($entry);
+
+            if ($protected !== null) {
+                $tools[$key] = $protected;
+
+                continue;
+            }
+
+            // The four fixed CMF entry points are plain tools on purpose: they
+            // must answer before a person has signed in. Every other tool a
+            // packstub server could not protect is left out, as before.
+            $class = is_object($entry) ? $entry::class : $entry;
+
+            if (is_string($class) && is_a($class, SystemTool::class, true)) {
+                $tools[$key] = $entry;
             }
         }
 

@@ -15,6 +15,7 @@ final class OAuthException extends RuntimeException
         public readonly string $error,
         public readonly string $errorDescription = '',
         public readonly int $status = 400,
+        public readonly array $extra = [],
     ) {
         parent::__construct($errorDescription !== '' ? $errorDescription : $error);
     }

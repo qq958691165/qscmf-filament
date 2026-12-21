@@ -18,6 +18,7 @@ use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Laravel\Mcp\Server\Middleware\AddWwwAuthenticateHeader;
 use Laravel\Sanctum\PersonalAccessToken;
+use Packstub\Agents\AgentsManager;
 use Packstub\Agents\Http\Middleware\AuthenticateAgent;
 use Packstub\Agents\Jobs\RunAgentTurn;
 use Packstub\Agents\Mcp\AgentServer;
@@ -28,6 +29,9 @@ use Packstub\FilamentAgents\Pages\AgentAccess;
 use Packstub\FilamentAgents\Pages\Chat;
 use PDOException;
 use Quansitech\Cmf\Agent\Http\AuthorizeMcpAccess;
+use Quansitech\Cmf\Agent\Http\EnforceMcpAccess;
+use Quansitech\Cmf\Agent\Http\RunGuardOnlyWhenNeeded;
+use Quansitech\Cmf\Agent\Mcp\CmfAgentServer;
 use Quansitech\Cmf\Agent\OAuth\ClientCredentials;
 use Quansitech\Cmf\Agent\OAuth\Http\Middleware\AdvertiseOAuthChallenge;
 use Quansitech\Cmf\Agent\Support\DefaultSpendingLimits;
@@ -86,12 +90,36 @@ final class CmfAgentServiceProvider extends ServiceProvider
 
             $middleware = config('packstub-agents.mcp.middleware', []);
 
-            // The OAuth challenge hint must wrap the WHOLE chain, including the
-            // auth:sanctum / AuthenticateAgent steps that reject the request before the
-            // authorization gate is reached, so it is prepended rather than appended.
+            // The four system entry points are reachable before sign-in, so the
+            // stock Sanctum/authenticate-agent guards cannot run ahead of our
+            // JSON-RPC aware boundary: they reject every anonymous request. They
+            // stay in the chain, wrapped, because they are what resolves the
+            // bearer token, switches the default guard and enters the workspace
+            // for every call that does need a credential.
+            $middleware = array_values(array_map(
+                // A plain `throttle:max,minutes` entry would key anonymous requests
+                // only by IP, sharing one bucket (and window) with /oauth/register
+                // and /oauth/authorize. Route the stock MCP throttle through its
+                // own named limiter so each endpoint keeps an independent counter.
+                static fn (mixed $entry): mixed => is_string($entry) && preg_match('/^throttle:(\d+),(\d+)$/', $entry) === 1
+                    ? 'throttle:cmf-agent-mcp'
+                    : (in_array($entry, [
+                        'auth:sanctum',
+                        AuthenticateAgent::class,
+                    ], true) ? RunGuardOnlyWhenNeeded::class.':'.$entry : $entry),
+                (array) $middleware,
+            ));
+
+            if (app(AgentsManager::class)->serverClass() === AgentServer::class) {
+                config(['packstub-agents.mcp.server' => CmfAgentServer::class]);
+            }
+
+            // Order matters: the 401 for a missing token must come before the
+            // stock guard, which throws its own bare exception; the person
+            // checks come after the guards have resolved them.
             $middleware = (bool) config('cmf-agent.oauth.enabled', false)
-                ? [AdvertiseOAuthChallenge::class, ...$middleware, AuthorizeMcpAccess::class]
-                : [...$middleware, AuthorizeMcpAccess::class];
+                ? [AdvertiseOAuthChallenge::class, AuthorizeMcpAccess::class, ...$middleware, EnforceMcpAccess::class]
+                : [AuthorizeMcpAccess::class, ...$middleware, EnforceMcpAccess::class];
 
             config(['packstub-agents.mcp.middleware' => array_values(array_unique($middleware))]);
         });
@@ -274,9 +302,25 @@ final class CmfAgentServiceProvider extends ServiceProvider
         // address do not starve each other, while a single client cannot brute force.
         RateLimiter::for('cmf-agent-oauth-token', fn (Request $request): Limit => $this->oauthLimit($request, 'token', '60,1'));
         RateLimiter::for('cmf-agent-oauth-revoke', fn (Request $request): Limit => $this->oauthLimit($request, 'revoke', '60,1'));
+        // Anonymous endpoints each get their own named bucket. Laravel's plain
+        // `throttle:max,minutes` hashes guests only by IP, so /mcp, /oauth/register
+        // and /oauth/authorize used to share one counter and one window.
+        RateLimiter::for('cmf-agent-mcp', fn (Request $request): Limit => $this->ipLimit($request, 'mcp', '60,1'));
+        RateLimiter::for('cmf-agent-oauth-authorize', fn (Request $request): Limit => $this->ipLimit($request, 'authorize', '30,1'));
+        RateLimiter::for('cmf-agent-oauth-register', fn (Request $request): Limit => $this->ipLimit($request, 'register', '10,60'));
     }
 
     private function oauthLimit(Request $request, string $key, string $default): Limit
+    {
+        return $this->configuredLimit($key, $default)->by($this->requestClientKey($request));
+    }
+
+    private function ipLimit(Request $request, string $key, string $default): Limit
+    {
+        return $this->configuredLimit($key, $default)->by((string) $request->ip());
+    }
+
+    private function configuredLimit(string $key, string $default): Limit
     {
         $limits = (array) config('cmf-agent.oauth.rate_limits', []);
         $parts = array_map('trim', explode(',', (string) ($limits[$key] ?? $default)));
@@ -286,7 +330,7 @@ final class CmfAgentServiceProvider extends ServiceProvider
         // Limit's constructor is ($key, $maxAttempts, $decaySeconds); using the named
         // constructor avoids passing the attempt count into the key slot (which would
         // silently fall back to the default 60 attempts).
-        return Limit::perMinute($max, $decayMinutes)->by($this->requestClientKey($request));
+        return Limit::perMinute($max, $decayMinutes);
     }
 
     private function requestClientKey(Request $request): string

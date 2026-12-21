@@ -43,14 +43,56 @@ final class AgentConnectPageTest extends TestCase
             ->assertOk()
             ->assertSee('https://filament.example.test/mcp', false)
             ->assertSee(e(ConnectInstructions::claudeCommand()), false)
-            ->assertSee('请把 https://filament.example.test/mcp 添加为 HTTP MCP 服务器', false)
+            ->assertSee('完整读一遍公开文档 https://filament.example.test/agent-connect', false)
             ->assertDontSee('/admin/login', false);
 
-        // 两种可复制内容都要能选中复制：目标元素与复制按钮都存在。
+        // 公开页是唯一完整接入文档：固定入口、设备授权、官方脚本、凭证与错误处理都要在页面上。
+        $response->assertSee('https://filament.example.test/agent-connect/script.py', false)
+            ->assertSee('https://filament.example.test/oauth/device/code', false)
+            ->assertSee('https://filament.example.test/oauth/device', false)
+            ->assertSee('https://filament.example.test/oauth/token', false)
+            ->assertSee('cmf_list_tools', false)
+            ->assertSee('cmf_get_tool_schema', false)
+            ->assertSee('cmf_call_tool', false)
+            ->assertSee('urn:ietf:params:oauth:grant-type:device_code', false)
+            ->assertSee('authorization_pending', false)
+            ->assertSee('cmf-agent-credentials.json', false)
+            ->assertSee('HTTP 401', false)
+            ->assertSee('HTTP 403', false);
+
+        // 可复制内容都要能选中复制：目标元素与复制按钮都存在。
         $response->assertSee('id="claude-command"', false)
             ->assertSee('id="agent-prompt"', false)
             ->assertSee('data-copy="claude-command"', false)
-            ->assertSee('data-copy="agent-prompt"', false);
+            ->assertSee('data-copy="agent-prompt"', false)
+            ->assertSee('data-copy="agent-script-command"', false);
+    }
+
+    public function test_official_script_is_served_for_download(): void
+    {
+        $this->assertTrue(Route::has('cmf-agent.connect.script'));
+
+        $response = $this->get('/agent-connect/script.py')
+            ->assertOk()
+            ->assertHeader('X-Robots-Tag', 'noindex')
+            ->assertHeader('Content-Type', 'text/x-python; charset=UTF-8');
+
+        $this->assertStringContainsString('no-store', (string) $response->headers->get('Cache-Control'));
+
+        $source = (string) $response->getContent();
+        // 官方脚本要独立完成检查、设备授权、轮询、凭证保存与刷新，不能只做一半。
+        foreach (['device_authorization', 'urn:ietf:params:oauth:grant-type:device_code', 'authorization_pending',
+            'cmf_authenticate', 'cmf_list_tools', 'cmf_get_tool_schema', 'cmf_call_tool', 'refresh_token', 'S_IRUSR'] as $needle) {
+            $this->assertStringContainsString($needle, $source);
+        }
+
+        // 端点只能来自站点发布的标准元数据，不能写死；凭证也不能被打印出来。
+        $this->assertStringContainsString('/.well-known/oauth-authorization-server', $source);
+        $this->assertStringContainsString('/.well-known/oauth-protected-resource', $source);
+        $this->assertStringNotContainsString('/oauth/device/code', $source);
+        $this->assertStringNotContainsString('filament.example.test', $source);
+        $this->assertStringNotContainsString('print(access_token', $source);
+        $this->assertStringNotContainsString('print(refresh_token', $source);
     }
 
     public function test_public_page_is_not_indexed_and_not_cached(): void
@@ -185,8 +227,38 @@ final class AgentConnectPageTest extends TestCase
 
         $this->get('/agent-connect')
             ->assertOk()
-            ->assertSee('请把 https://filament.example.test/mcp 添加为 HTTP MCP 服务器', false)
-            ->assertSee('使用 OAuth 授权码流程（PKCE）接入', false)
-            ->assertSee('如果当前客户端无法直接添加，请告诉我需要在哪个设置入口添加', false);
+            ->assertSee('完整读一遍公开文档 https://filament.example.test/agent-connect', false)
+            ->assertSee('不要把凭证贴进聊天', false)
+            ->assertSee('HTTP 403 表示当前身份没有该权限', false)
+            ->assertSee('只有在确实拿到当前用户的工具清单、并完成双方约定的只读验证之后，才能报告接入成功', false);
+    }
+
+    /**
+     * 公开页提示词要能被低能力模型照着执行：编号步骤、明确禁止项、成功条件与错误分支。
+     */
+    public function test_public_prompt_is_strict_and_operation_oriented(): void
+    {
+        $prompt = ConnectInstructions::publicPrompt();
+
+        for ($step = 1; $step <= 10; $step++) {
+            $this->assertStringContainsString($step.'. ', $prompt, '提示词必须保留第 '.$step.' 步的编号');
+        }
+
+        foreach ([
+            'https://filament.example.test/agent-connect',
+            'https://filament.example.test/agent-connect/script.py',
+            '不要猜', '不要自己写 OAuth 流程', '不要占用 localhost 回调端口', '不要向用户索取或复述密码',
+            'cmf_authenticate', 'cmf_list_tools', 'cmf_get_tool_schema', 'cmf_call_tool',
+            '写操作超时或结果不明时，先重新读取状态再决定是否重试',
+            '只有 HTTP 401 才重跑官方脚本', 'HTTP 403 表示当前身份没有该权限',
+            '才能报告接入成功',
+        ] as $needle) {
+            $this->assertStringContainsString($needle, $prompt);
+        }
+
+        // 提示词不重复维护协议：不出现端点细节与 scope 名称。
+        $this->assertStringNotContainsString('/oauth/device/code', $prompt);
+        $this->assertStringNotContainsString('offline_access', $prompt);
+        $this->assertStringNotContainsString('PKCE', $prompt);
     }
 }

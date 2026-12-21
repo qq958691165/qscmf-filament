@@ -44,7 +44,8 @@ final class MetadataController
             'revocation_endpoint' => $base.'/revoke',
             'scopes_supported' => OAuthIssuer::SCOPES,
             'response_types_supported' => ['code'],
-            'grant_types_supported' => ['authorization_code', 'refresh_token'],
+            'grant_types_supported' => ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+            'device_authorization_endpoint' => url('/'.trim((string) config('cmf-agent.oauth.path', 'oauth'), '/').'/device/code'),
             'code_challenge_methods_supported' => ['S256'],
             'token_endpoint_auth_methods_supported' => ['none', 'client_secret_basic', 'client_secret_post'],
         ];

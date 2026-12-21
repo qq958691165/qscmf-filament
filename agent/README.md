@@ -215,7 +215,7 @@ return [
 
 Packstub 工具日志默认记录参数和结果。按业务数据设置 `AGENT_TOOL_LOG`、`AGENT_TOOL_LOG_RESULTS` 和 `AGENT_REDACT`。
 
-CMF 助手和 Packstub MCP 的内置 `tools/call` 使用同一套工具响应处理。采用 Packstub 标准 `AgentTool::handle()` 的工具会自动接入，包括默认注册的 `draw-chart`、有 `AgentResource` 时注册的 `show-table`，以及启用知识库查询后注册的 `search-knowledge-base`。工具保留原有名称、参数、返回结构和授权检查。直接继承 Laravel MCP `Tool` 或覆盖了 Packstub `handle()` 的工具，须迁移到 `CmfAgentTool`，才能通过内置处理器提供给助手和外部 MCP。标准处理器依赖 Packstub `AgentTool` 执行读写与令牌工具范围检查。
+CMF 助手和 Packstub MCP 的内置 `tools/call` 使用同一套工具响应处理。采用 Packstub 标准 `AgentTool::handle()` 的工具会自动接入，包括默认注册的 `draw-chart`、有 `AgentResource` 时注册的 `show-table`，以及启用知识库查询后注册的 `search-knowledge-base`。工具保留原有名称、参数、返回结构和授权检查。直接继承 Laravel MCP `Tool` 或覆盖了 Packstub `handle()` 的工具，须迁移到 `CmfAgentTool`，才能通过内置处理器提供给助手和外部 MCP。标准处理器不再检查令牌的 `read`/`write` 能力或逐工具范围：权限实时跟随当前账号角色、租户、工具可用性与业务 Policy/数据范围。
 
 通过 Laravel MCP 的 `Mcp::web()` 启动 Packstub `AgentServer` 或其子类时，内置 `tools/list` 和 `tools/call` 会在 `boot()` 结束且请求已绑定后按原类型解析工具类。在 `boot()` 中重新登记同一个内置处理器也适用。普通调用的工具构造器可注入 `Laravel\Mcp\Request`。若使用 Laravel MCP 的 `ToolSearch` 延迟工具组，构造器按上游行为看到外层请求，请在工具执行方法中读取子调用的参数。
 
@@ -228,7 +228,7 @@ CMF 助手和 Packstub MCP 的内置 `tools/call` 使用同一套工具响应处
 工具是否算写入工具，不由它写在 `tools` 还是 `extra.cmf-agent.tools` 决定，而是看工具类上有没有 `#[IsReadOnly]`：
 
 - 有 `#[IsReadOnly]`：只读工具，后台对话中可直接执行。
-- 没有该注解：默认按写入工具处理，后台对话会先要求人工批准；外部 MCP 还要求令牌带 `write` 能力，只读令牌的工具列表会隐藏写工具，按名称直接调用会报告找不到该工具。只读工具要求 `read` 能力；`read` 与 `write` 相互独立，`write` 不再隐含 `read`。
+- 没有该注解：默认按写入工具处理，后台对话会先要求人工批准；外部 MCP 不再区分 read/write 令牌能力，也没有工具快照，工具列表与调用资格实时跟随当前账号角色、租户、工具可用性与业务 Policy/数据范围。
 
 ```php
 use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
@@ -273,15 +273,15 @@ DB::transaction(function () use ($actor, $id, $newTitle, $oldTitle) {
 
 ## 外部 MCP 与 OAuth 授权
 
-配置开启后，外部客户端使用 OAuth 授权码 + PKCE（S256）流程：从 `/agent-connect` 或面板 Agent setup 复制 MCP 地址/命令，让客户端发现 OAuth 元数据并发起授权。登录后的同意页显著显示当前账号的姓名和邮箱（字段缺失时安全回退），列出本次请求的 read/write 范围；页面不再逐工具勾选，只保留一次“同意授权”或“拒绝”。
+配置开启后，外部客户端使用 OAuth 授权码 + PKCE（S256）或设备授权（device authorization，见 `/agent-connect` 的脚本）流程：从 `/agent-connect` 或面板 Agent setup 复制 MCP 地址/命令，让客户端发现 OAuth 元数据并发起授权。登录后的同意页显著显示当前账号的姓名和邮箱（字段缺失时安全回退），只做一次“允许该客户端以当前登录身份访问 CMF”的确认；页面不逐工具勾选，也不展示读写范围或逐工具授权。
 
-同意时会把“当前账号角色允许且属于本次 scope”的工具名快照写入授权码和令牌，并为每个工具签发对应的 `tool:{name}` 能力。之后新注册的工具，或角色后来才允许的工具，不会进入既有授权；角色收紧后即使工具仍在快照中，每次 MCP 调用也会再次检查角色并拒绝。若确认时没有可用工具，授权仍保持显式空工具快照，不会退化成“以后允许全部工具”。只请求 read 时快照只读工具，只请求 write 时快照写工具，同时请求二者才会包含两类。服务端会把同意页对应的 scope 绑定到本次授权请求，提交时不能借修改 POST 扩大客户端请求的范围。
+令牌不携带读写范围，也不携带工具名快照：授权只记录“哪个客户端、哪个人（以及哪个工作区）”。能调用哪些工具完全由每次请求现算——当前账号角色、当前租户、工具可用性与业务 Policy/数据范围——因此新注册的工具、角色放宽或收紧都会立即生效，既不需要重新授权，也不会因为旧快照而被永久挡在门外。`read`、`write` 仍作为协议兼容的 scope 名接受并按原样回显，但它们不再写入令牌能力、也不再放行或限制任何工具；写工具的资格与只读工具一样只看角色与业务 Gate。服务端仍会把同意页对应的 scope 绑定到本次授权请求，提交时不能借修改 POST 扩大客户端请求的范围。
 
 Access token 默认 60 分钟。只有请求 `offline_access`、`oauth.refresh_token=true`，且客户端注册了 `refresh_token` grant 时才签发 refresh token；同意页也只在这种实际可签发的情况下展示离线访问；每次渲染会生成一次性 consent nonce，重复打开同一授权 URL 会让旧页面失效，`POST /oauth/authorize` 只接受该 nonce 对应的服务端快照。POST 还会核对展示时的 refresh 决策和 TTL，任一变化都会作废旧页面并要求重新授权。授权码保存确认时的 refresh 决策与 TTL；兑换时当前 TTL 不一致则拒绝兑换并终止该链，避免 POST 后配置或 grant 变化补发页面未承诺的 refresh token。refresh token 默认有效期 1 天；旧授权在轮换前保持原有 `refresh_expires_at`，每次实际签发新 refresh token 时才按当时的 `refresh_token_ttl_days` 计算。已完成旧版本授权、能够出示有效 refresh token 的链仍可继续轮换并升级到新记录。历史 `refresh_expires_at=null` 按旧 30 天策略从该行 `created_at` 推算，迁移会回填；null 不表示永不过期。支持 refresh token 的客户端必须保存每次轮换后的新值，不得复用旧 refresh token。
 
 默认 MCP 端点是 `POST /mcp`，OAuth 路由前缀是 `/oauth`，可用配置修改。`/admin/agent-access` 手动令牌页已移除，旧路由/快照有恒拒保护，没有配置可恢复。`Manage:AgentToken` 仍用于 OAuth 授权与 MCP 调用，不是恢复旧页面的权限。
 
-授权令牌使用 Sanctum，能力包括 `read` / `write` 与 `tool:{name}`。将 Bearer token 交由 OAuth 客户端管理，不要把真实令牌粘贴进共享文档。`/mcp` 每次调用仍检查令牌持有人、面板及 `Manage:AgentToken`，拒绝通配 `*` 令牌和仅网页登录会话。`read` 与 `write` 是相互独立的能力：只读工具要求 `read`，写工具要求 `write`，`write` 不再隐含 `read`，同时具备才可各自调用；工具仍受令牌范围和业务 Policy 约束。外部 MCP 写工具没有聊天中的逐次人工批准弹窗，应只授权必要工具。
+授权令牌使用 Sanctum，只证明持有人身份，能力里不含 `read` / `write`，也不含 `tool:{name}`（工作区部署下只含 `tenant:{slug}` 绑定）。将 Bearer token 交由 OAuth 客户端管理，不要把真实令牌粘贴进共享文档。`/mcp` 每次调用仍检查令牌持有人、面板支持、`Manage:AgentToken` 当前权限，拒绝通配 `*` 令牌和仅网页登录会话；业务工具再按当前角色、租户、资源 `create`/`update`/`viewAny`/`view` Gate 与业务 Policy、数据范围逐次判定。外部 MCP 写工具没有聊天中的逐次人工批准弹窗，应按最小角色授权，并在超时或结果不明时先读回再决定是否重试。
 
 登录后的 `/admin/agent-guide` 在共享说明正文下展示“已授权客户端”。列表只包含当前 user_type + user_id 严格匹配、未撤销且仍有有效 access token 或 refresh token 的链；一条 OAuthChain 一行，按授权时间倒序，显示客户端名称、实际回调域名和 OAuthChain.created_at。列表中不展示 token、secret 或完整 chain_id。MySQL 的 `user_type` 使用 `utf8mb4_bin`，运行时 owner 查询也使用二进制比较，避免同一数字 ID 的大小写 morph type 互相命中。确认撤销后按本地链行 ID 和 owner 锁定目标链，令全部轮换 token 和底层 PAT 失效；只有赢得 active→revoked 状态迁移的请求记录一次可定位的 `revoke_ui` 事件，重复点击幂等，跨用户或伪造记录不会影响其他授权。
 
@@ -291,7 +291,7 @@ Access token 默认 60 分钟。只有请求 `offline_access`、`oauth.refresh_t
 
 ### 旧客户端迁移
 
-旧手动令牌客户端应改用支持 OAuth 的 MCP 客户端，在上述接入说明入口发起新授权并确认工具范围；不支持 OAuth 的客户端不能继续按旧签发页操作。删除手动签发页面**不会自动撤销所有已有 Sanctum PAT**：仍满足当前 MCP 认证、能力、权限和有效期检查的已有令牌可能继续调用。要停用旧手动令牌，管理员需识别并撤销相应 PAT，避免误删其他用途令牌；此操作与升级分开审批。
+旧手动令牌客户端应改用支持 OAuth 的 MCP 客户端，在上述接入说明入口发起新授权；不支持 OAuth 的客户端不能继续按旧签发页操作。删除手动签发页面**不会自动撤销所有已有 Sanctum PAT**：仍满足当前 MCP 认证、`Manage:AgentToken` 当前权限和有效期检查的已有令牌可能继续调用（旧令牌里的 `read`/`write`/`tool:{name}` 能力已被忽略，不再放行或限制任何工具）。要停用旧手动令牌，管理员需识别并撤销相应 PAT，避免误删其他用途令牌；此操作与升级分开审批。
 
 早期 OAuth 无授权链记录的迁移处理、旧 `/mcp/admin` 接入及回滚限制见 [升级说明](UPGRADING.md)。不要假定所有旧令牌都被自动转换或自动失效。
 
@@ -301,7 +301,7 @@ Access token 默认 60 分钟。只有请求 `offline_access`、`oauth.refresh_t
 
 - 工具作者可以通过 `$ability` 声明工具级 Gate。省略时，Packstub 不做这项工具级检查。
 - 工具作者负责在 `execute()` 中对业务记录执行 Policy 检查，并在查询中应用数据范围。CMF 不会从工具类自动推断模型或记录权限。
-- 写入工具在聊天中需要人工批准。外部 MCP 的写工具需要带 `write` 能力的令牌，只读工具需要 `read` 能力，二者不互相隐含。两个入口都依赖工具自身的业务授权。
+- 写入工具在聊天中需要人工批准。外部 MCP 不再区分 read/write 令牌能力，也没有工具快照：只读与写工具的资格都实时跟随当前账号角色、租户、工具可用性与业务 Policy/数据范围，两个入口都依赖工具自身的业务授权。
 - 不需要外部 MCP 时，把 `enable_packstub_mcp` 设为 `false`；MCP 与 OAuth 路由受开关保护，说明页显示维护态。
 - `agent_access=false` 阻止新 OAuth 授权同意并使说明页显示维护态（不关闭 token/refresh/revoke 端点）；不是撤销操作，MCP 中间件不检查此键。`oauth.enabled=false` 同样不能当作撤销已有 PAT 的方式；已有授权仍可在登录后的 Agent setup 中查看和撤销。需用开关整体停止调用时关闭 MCP。
 - `driver=queue` 时任务在 console 环境执行；若要让模型审计写入，需在宿主的 `config/audit.php` 设置 `'console' => true`，否则建议保持默认 `sync`。
@@ -346,4 +346,4 @@ php artisan route:list --path=mcp -v
 
 v2 使用现有 APP_KEY 域分离派生 HMAC-SHA256，完整主表原始字段（含 hidden/bypass）继续参与变化检测，但不输出这些字段。缺失或非法 APP_KEY 时不签发快照且更新失败关闭。v1 快照拒收；APP_KEY 轮换使已有 v2 快照失效，客户端必须重读。不新增生产密钥配置，也不要求本次部署轮换 APP_KEY。
 
-仅默认数据库连接上的资源开放写工具（create/update）；非默认连接资源只保留 list/get 只读，不生成也不执行 create/update，其 list/get 也不访问 `cmf_agent_write_versions`（版本表由迁移只在默认连接创建）。快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 读取都必须有 read scope；write scope 不隐含 read。
+仅默认数据库连接上的资源开放写工具（create/update）；非默认连接资源只保留 list/get 只读，不生成也不执行 create/update，其 list/get 也不访问 `cmf_agent_write_versions`（版本表由迁移只在默认连接创建）。快照不保护关联关系变化。主键被查询投影别名替换且不能与真实主表键一致时，get/list/update 保守拒绝，不提供可误用的并发令牌。标准工具、实际注册的 MCP resources 与 prompts 的读取不再检查令牌 read scope（读写授权已取消），改由当前角色、租户与业务 Policy 决定；resources/prompts 仍整体不对 MCP 开放，只开放四个固定入口工具。

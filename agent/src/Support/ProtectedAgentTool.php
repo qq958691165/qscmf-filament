@@ -7,6 +7,7 @@ namespace Quansitech\Cmf\Agent\Support;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
+use Packstub\Agents\Facades\Agents;
 use Packstub\Agents\Mcp\AgentTool;
 use Quansitech\Cmf\Agent\CmfAgentTool;
 use ReflectionMethod;
@@ -101,6 +102,18 @@ final class ProtectedAgentTool extends AgentTool
         return self::supports($tool::class) && $this->tokenRefusal() === null && $tool->eligibleForRegistration();
     }
 
+    /**
+     * CMF 四个固定入口用的资格判定：只看角色，不看令牌形态。
+     *
+     * shouldRegister() 必须保持 vendor 口径，因为同一个包装类也用于应用自己挂载的
+     * vendor 服务器（/custom-mcp 之类），那里仍按 read/write 与 tool:{name} 过滤。
+     * CMF 入口的令牌层由本类 callRefusal() 统一放行，所以这里只保留角色这一层。
+     */
+    public function eligibleForEntryPoint(): bool
+    {
+        return self::supports($this->tool()::class) && Agents::allows($this->tool()->ability());
+    }
+
     public function isReadOnly(): bool
     {
         return $this->tool()->isReadOnly();
@@ -121,15 +134,17 @@ final class ProtectedAgentTool extends AgentTool
         return $this->tool();
     }
 
+    /**
+     * 令牌层不设限：CMF 访问令牌只证明身份，工具资格每次按当前角色、租户、可用性与
+     * 业务 Policy 现算（角色层 callRefusal、执行层 Gate/Policy 都仍然生效）。
+     *
+     * 不复用被包装工具的结果，是因为 vendor 的 AgentTool::tokenRefusal() 仍按旧形态
+     * 拦截（read 令牌看不见写工具、tool:{name} 逐工具点名）；CMF 自己的工具子类也已
+     * 统一改为不设限。
+     */
     public function tokenRefusal(): ?string
     {
-        $token = self::accessToken();
-
-        if ($this->isReadOnly() && $token !== null && ! $token->can('read')) {
-            return '该访问令牌没有 read 权限，不能调用只读工具。';
-        }
-
-        return $this->tool()->tokenRefusal();
+        return null;
     }
 
     protected function callRefusal(): ?array
@@ -138,7 +153,15 @@ final class ProtectedAgentTool extends AgentTool
             return [$refusal, 'token'];
         }
 
-        return self::usesStandardHandler($this->tool()::class) ? $this->tool()->callRefusal() : ['工具不可用。', 'role'];
+        // 复现 vendor 的租户/角色两层拦截，但不复现它的令牌层：vendor
+        // AgentTool::callRefusal() 的最后一步是自身的 tokenRefusal()，会按
+        // read/write 与 tool:{name} 拦截普通 OAuth/设备令牌。这里只跳过令牌层，
+        // 包装非 CmfAgentTool 的业务工具时同样按当前角色现算。
+        if (($refusal = self::membershipRefusal()) !== null) {
+            return [$refusal, 'workspace'];
+        }
+
+        return Agents::allows($this->ability()) ? null : [self::refusal(), 'role'];
     }
 
     protected function refused(Request $request, string $refusal, string $by): Response

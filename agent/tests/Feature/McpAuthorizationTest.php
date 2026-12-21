@@ -67,55 +67,68 @@ final class McpAuthorizationTest extends TestCase
 
     public function test_mcp_checks_authentication_token_abilities_and_current_permission(): void
     {
-        $this->mcp()->assertUnauthorized();
-        $this->mcp('not-a-token')->assertUnauthorized();
+        // 未授权只允许系统入口；业务调用缺凭证就是 401，凭证无效也是 401。
+        $this->mcp(null, 'registered_test_tool')->assertUnauthorized();
+        $this->mcp('not-a-token', 'registered_test_tool')->assertUnauthorized();
 
         $actor = $this->actor();
         $token = $actor->createToken('Read', ['read'])->plainTextToken;
-        $this->mcp($token)->assertOk();
-        $this->mcp($actor->createToken('Wildcard', ['*'])->plainTextToken)->assertForbidden();
-        $this->mcp($actor->createToken('Other scope', ['tool:registered_test_tool'])->plainTextToken)->assertForbidden();
+        $this->assertContains('registered_test_tool', $this->mcpToolNames($this->listMcpTools($token)->assertOk()));
 
+        // 通配令牌是协议层拒绝：一律 403，不重新登录。
+        $this->mcp($actor->createToken('Wildcard', ['*'])->plainTextToken, 'registered_test_tool')->assertForbidden();
+
+        // 令牌能力不再决定工具资格：没有 read/write、只点名某个工具的令牌
+        // 与普通令牌一样能看到并按当前角色调用工具。
+        $scoped = $actor->createToken('Other scope', ['tool:registered_test_tool'])->plainTextToken;
+        $this->assertContains('registered_test_tool', $this->mcpToolNames($this->listMcpTools($scoped)->assertOk()));
+        $this->callMcpTool($scoped, 'registered_test_tool', [])->assertOk()->assertJsonPath('result.isError', false);
+
+        // 当前角色失去管理权限：仍是 403，不重新登录。
         $actor->update(['abilities' => []]);
-        $this->mcp($token)->assertForbidden();
+        $this->mcp($token, 'registered_test_tool')->assertForbidden();
     }
 
-    public function test_read_tokens_and_tool_scopes_limit_available_calls(): void
+    public function test_current_role_decides_tool_eligibility_not_the_token_shape(): void
     {
         Agents::knowledgeBase(using: static fn (): array => []);
         $actor = $this->actor();
         $readToken = $actor->createToken('Read', ['read'])->plainTextToken;
-        $scopedToken = $actor->createToken('Scoped', ['write', 'tool:registered_test_tool'])->plainTextToken;
+        $writeToken = $actor->createToken('Write', ['write'])->plainTextToken;
 
-        $this->mcp($readToken)->assertOk()->assertJsonPath('result.tools.0.name', 'registered_test_tool')->assertJsonCount(2, 'result.tools')->assertJsonPath('result.tools.1.name', 'search-knowledge-base');
-        $this->mcp($readToken, 'failing_test_tool')->assertStatus(400)->assertJsonPath('error.message', 'Tool [failing_test_tool] not found.');
-        // read 与 write 独立：write-only 令牌看不到、也调不到只读工具。
-        $this->mcp($scopedToken, 'registered_test_tool')->assertStatus(400);
-        $this->mcp($scopedToken, 'failing_test_tool')->assertStatus(400);
-        // read-only 令牌不能调用写工具。
-        $this->mcp($readToken, 'writing_test_tool')->assertStatus(400);
-        // 同时具备 read+write 的令牌可按各自权限调用只读工具。
-        $bothToken = $actor->createToken('Both', ['read', 'write', 'tool:registered_test_tool'])->plainTextToken;
-        $this->mcp($bothToken, 'registered_test_tool')->assertOk()->assertJsonPath('result.isError', false);
+        // 令牌形态不参与判定：只有 read 的令牌与只有 write 的令牌，看到的清单完全一致。
+        $readNames = $this->mcpToolNames($this->listMcpTools($readToken)->assertOk());
+        $writeNames = $this->mcpToolNames($this->listMcpTools($writeToken)->assertOk());
+        $this->assertSame($readNames, $writeNames);
+        $this->assertContains('registered_test_tool', $readNames);
+        $this->assertContains('search-knowledge-base', $readNames);
+        $this->assertContains('writing_test_tool', $readNames);
+        $this->callMcpTool($readToken, 'writing_test_tool', [])->assertOk()->assertJsonPath('result.isError', false);
+        $this->callMcpTool($writeToken, 'registered_test_tool', [])->assertOk()->assertJsonPath('result.isError', false);
+
+        // 真正收紧的是角色：没有 Manage:AgentToken 的令牌持有人既列不出也调不了任何业务工具。
+        $actor->update(['abilities' => []]);
+        $this->mcp($readToken, 'writing_test_tool')->assertForbidden();
+        $this->listMcpTools($readToken)->assertForbidden();
     }
 
     public function test_mcp_middleware_rejects_unsupported_panel_and_stale_route(): void
     {
         $token = $this->actor()->createToken('Read', ['read'])->plainTextToken;
         config(['cmf-agent.panel' => 'other']);
-        $this->mcp($token)->assertForbidden();
+        $this->mcp($token, 'registered_test_tool')->assertForbidden();
 
         Route::post('/mcp', static fn () => response()->noContent());
-        $this->mcp($token)->assertStatus(503);
+        $this->mcp($token, 'registered_test_tool')->assertStatus(503);
         config(['cmf-agent.enable_packstub_mcp' => false]);
-        $this->mcp($token)->assertNotFound();
+        $this->mcp($token, 'registered_test_tool')->assertNotFound();
     }
 
     public function test_database_errors_are_safe_in_mcp_chat_bridge_and_tool_log(): void
     {
         $actor = $this->actor();
         $token = $actor->createToken('Write', ['write'])->plainTextToken;
-        $this->mcp($token, 'failing_test_tool')->assertOk()
+        $this->callMcpTool($token, 'failing_test_tool', [])->assertOk()
             ->assertJsonPath('result.isError', true)
             ->assertJsonPath('result.content.0.text', '工具执行失败。');
 
@@ -159,10 +172,10 @@ final class McpAuthorizationTest extends TestCase
     {
         $token = $this->actor()->createToken('Read', ['read'])->plainTextToken;
         Agents::mapToolResultsUsing(static fn () => throw new \RuntimeException('Internal mapper details'));
-        $this->mcp($token, 'registered_test_tool')->assertJsonPath('result.content.0.text', '工具执行失败。');
+        $this->callMcpTool($token, 'registered_test_tool', [])->assertJsonPath('result.content.0.text', '工具执行失败。');
 
         Agents::mapToolResultsUsing(null);
-        $this->mcp($token, 'registered_test_tool', ['reject' => true])->assertJsonPath('result.content.0.text', '请刷新记录后重试。');
+        $this->callMcpTool($token, 'registered_test_tool', ['reject' => true])->assertJsonPath('result.content.0.text', '请刷新记录后重试。');
         $this->assertEqualsCanonicalizing(['工具执行失败。', '请刷新记录后重试。'], AgentToolCall::query()->pluck('error')->all());
     }
 
@@ -175,7 +188,7 @@ final class McpAuthorizationTest extends TestCase
             ? ['value' => NAN]
             : throw new \RuntimeException('Internal mapper details'));
 
-        $response = $this->mcp($token, 'writing_test_tool')->assertOk()->assertJsonPath('result.isError', false);
+        $response = $this->callMcpTool($token, 'writing_test_tool', [])->assertOk()->assertJsonPath('result.isError', false);
         $payload = json_decode($response->json('result.content.0.text'), true, flags: JSON_THROW_ON_ERROR);
 
         $this->assertTrue($payload['executed']);
@@ -198,7 +211,7 @@ final class McpAuthorizationTest extends TestCase
             'fixture-db', 'insert into fixture values (?)', ['fixture-binding'], new \PDOException('Fixture error'),
         ));
 
-        $this->mcp($token, 'registered_test_tool')->assertOk()->assertJsonPath('result.isError', false);
+        $this->callMcpTool($token, 'registered_test_tool', [])->assertOk()->assertJsonPath('result.isError', false);
         Log::shouldHaveReceived('warning')->once()->with('CMF Agent tool log write failed.', ['exception_type' => QueryException::class]);
         Log::shouldNotHaveReceived('error');
     }
@@ -333,24 +346,20 @@ final class McpAuthorizationTest extends TestCase
         $writeOnly = $actor->createToken('Write only', ['write'])->plainTextToken;
         $readOnly = $actor->createToken('Read only', ['read'])->plainTextToken;
 
-        foreach ([
-            'resources/list' => 'resources',
-            'resources/templates/list' => 'resourceTemplates',
-            'prompts/list' => 'prompts',
-        ] as $method => $key) {
-            $this->mcpMethod($writeOnly, $method)->assertOk()->assertJsonPath('result.'.$key, []);
+        // 固定入口协议只暴露四个系统工具：资源与提示词清单对任何令牌都是空的，
+        // 业务内容只能经 cmf_list_tools 实时给出，没有第二处可被旧快照卡住的面。
+        foreach ([$writeOnly, $readOnly] as $token) {
+            foreach ([
+                'resources/list' => 'resources',
+                'resources/templates/list' => 'resourceTemplates',
+                'prompts/list' => 'prompts',
+            ] as $method => $key) {
+                $this->mcpMethod($token, $method)->assertOk()->assertJsonPath('result.'.$key, []);
+            }
+
+            $this->mcpMethod($token, 'prompts/get', ['name' => 'any-prompt'])->assertStatus(400);
+            $this->mcpMethod($token, 'resources/read', ['uri' => 'cmf-agent://missing'])->assertStatus(400);
         }
-
-        $prompts = $this->mcpMethod($readOnly, 'prompts/list')->assertOk()->json('result.prompts');
-        $this->assertNotEmpty($prompts, 'AgentServer 实际注册的 prompts 必须可见');
-        $promptName = (string) $prompts[0]['name'];
-        $this->mcpMethod($writeOnly, 'prompts/get', ['name' => $promptName])->assertStatus(400);
-        $this->mcpMethod($readOnly, 'prompts/get', ['name' => $promptName])->assertOk();
-
-        // The stock method is wrapped even when this fixture registers no app resource.
-        $this->mcpMethod($readOnly, 'resources/list')->assertOk();
-        $this->mcpMethod($writeOnly, 'resources/read', ['uri' => 'cmf-agent://missing'])->assertStatus(400);
-        $this->mcpMethod($readOnly, 'resources/read', ['uri' => 'cmf-agent://missing'])->assertStatus(400);
     }
 
     private function mcpMethod(?string $token, string $method, array $params = []): TestResponse

@@ -91,11 +91,15 @@ final class ShowTableTest extends TestCase
 
         $this->assertContains(SearchKnowledgeBase::class, Agents::optInTools());
         $this->assertSame([DrawChart::class, ShowTable::class, SearchKnowledgeBase::class], Agents::toolClasses());
-        $this->postJson('/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ])->assertOk()->assertJsonCount(3, 'result.tools')->assertJsonPath('result.tools.0.name', 'draw-chart')
-            ->assertJsonPath('result.tools.2.annotations.readOnlyHint', true);
+
+        // MCP 只注册四个固定入口；业务工具由 cmf_list_tools 实时给出，且与聊天用同一份清单。
+        $this->listRegisteredTools($token)->assertOk()->assertJsonCount(4, 'result.tools')
+            ->assertJsonPath('result.tools.0.name', 'cmf_authenticate')
+            ->assertJsonPath('result.tools.3.name', 'cmf_call_tool');
+        $this->assertSame(
+            ['draw-chart', 'search-knowledge-base', 'show-table'],
+            collect($this->mcpPayload($this->listMcpTools($token)->assertOk())['tools'] ?? [])->pluck('name')->sort()->values()->all(),
+        );
 
         $this->app['auth']->forgetGuards();
         $this->actingAs($actor, 'web');
@@ -108,10 +112,13 @@ final class ShowTableTest extends TestCase
     {
         $token = $this->actor()->createToken('Read', ['read'])->plainTextToken;
         Agents::useTools([DrawChart::class]);
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
         config(['cmf-agent.test_table_failure' => true]);
 
-        $this->callTable($token)->assertOk()->assertJsonPath('result.isError', true)
+        // 应用自己挂载的服务器不受四个固定入口影响，仍按自己的清单暴露业务工具。
+        $this->callRegisteredTool($token, 'show-table', ['table' => 'test-users', 'title' => 'Users', 'limit' => 1])
+            ->assertOk()->assertJsonPath('result.isError', true)
             ->assertJsonPath('result.content.0.text', '工具执行失败。');
         $this->assertSame('工具执行失败。', AgentToolCall::query()->where('tool', 'show-table')->sole()->error);
     }
@@ -121,28 +128,35 @@ final class ShowTableTest extends TestCase
         $actor = $this->actor();
         $readToken = $actor->createToken('Read', ['read'])->plainTextToken;
         $writeToken = $actor->createToken('Write', ['write'])->plainTextToken;
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
 
-        $this->listMcpTools($readToken)->assertOk()->assertJsonCount(1, 'result.tools');
-        $this->callMcpTool($readToken, 'boot-write-tool', ['value' => 'read'])->assertStatus(400)
+        // 这是应用自己挂载的服务器，不是 CMF 的四个固定入口：vendor 仍按令牌能力过滤非只读工具，
+        // 而只读工具不再被 write 令牌挡掉。CMF 入口的实时角色判定见 McpAuthorizationTest 与
+        // OAuthAuthorizationManagementTest。
+        $readNames = collect($this->listRegisteredTools($readToken)->assertOk()->json('result.tools'))->pluck('name')->all();
+        $this->assertSame(['show-table'], $readNames);
+        $this->callRegisteredTool($readToken, 'boot-write-tool', ['value' => 'read'])->assertStatus(400)
             ->assertJsonPath('error.message', 'Tool [boot-write-tool] not found.');
-        // read/write 独立后，write-only 不再看到只读的 show-table，只剩写工具。
-        $this->listMcpTools($writeToken)->assertOk()->assertJsonCount(1, 'result.tools')
-            ->assertJsonPath('result.tools.0.name', 'boot-write-tool')
-            ->assertJsonPath('result.tools.0.title', 'Boot write tool')
-            ->assertJsonPath('result.tools.0.annotations.idempotentHint', true);
+
+        $writeNames = collect($this->listRegisteredTools($writeToken)->assertOk()->json('result.tools'))->pluck('name')->all();
+        sort($writeNames);
+        $this->assertSame(['boot-write-tool', 'show-table'], $writeNames);
+        $bootTool = collect($this->listRegisteredTools($writeToken)->json('result.tools'))->firstWhere('name', 'boot-write-tool');
+        $this->assertSame('Boot write tool', $bootTool['title']);
+        $this->assertTrue($bootTool['annotations']['idempotentHint']);
 
         Agents::mapToolResultsUsing(static function (array $result, BootWriteTool $tool, McpRequest $request): array {
             return [...$result, 'mapped' => $tool->name(), 'mapped_value' => $request->get('value')];
         });
 
-        $response = $this->callMcpTool($writeToken, 'boot-write-tool', ['value' => 'first'])->assertOk()
+        $response = $this->callRegisteredTool($writeToken, 'boot-write-tool', ['value' => 'first'])->assertOk()
             ->assertJsonPath('result.isError', false);
         $this->assertSame([
             'value' => 'first', 'injected_value' => 'first', 'mapped' => 'boot-write-tool', 'mapped_value' => 'first',
         ], json_decode($response->json('result.content.0.text'), true, flags: JSON_THROW_ON_ERROR));
 
-        $response = $this->callMcpTool($writeToken, 'boot-write-tool', ['value' => 'second'])->assertOk();
+        $response = $this->callRegisteredTool($writeToken, 'boot-write-tool', ['value' => 'second'])->assertOk();
         $this->assertSame('second', json_decode($response->json('result.content.0.text'), true, flags: JSON_THROW_ON_ERROR)['injected_value']);
         $this->assertInstanceOf(BootWriteTool::class, app(BootWriteTool::class));
     }
@@ -150,18 +164,19 @@ final class ShowTableTest extends TestCase
     public function test_boot_registered_tool_hides_untyped_errors_and_keeps_public_errors(): void
     {
         $token = $this->actor()->createToken('Write', ['write'])->plainTextToken;
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
 
-        $this->callMcpTool($token, 'boot-write-tool', ['value' => 'fail'])->assertOk()
+        $this->callRegisteredTool($token, 'boot-write-tool', ['value' => 'fail'])->assertOk()
             ->assertJsonPath('result.isError', true)
             ->assertJsonPath('result.content.0.text', '工具执行失败。')
             ->assertDontSee('Private boot tool failure');
         $this->assertSame('工具执行失败。', AgentToolCall::query()->where('tool', 'boot-write-tool')->sole()->error);
 
-        $this->callMcpTool($token, 'boot-write-tool', ['value' => 'reject'])->assertOk()
+        $this->callRegisteredTool($token, 'boot-write-tool', ['value' => 'reject'])->assertOk()
             ->assertJsonPath('result.isError', true)
             ->assertJsonPath('result.content.0.text', '请刷新记录后重试。');
-        $response = $this->callMcpTool($token, 'boot-write-tool', ['value' => null])->assertOk()
+        $response = $this->callRegisteredTool($token, 'boot-write-tool', ['value' => null])->assertOk()
             ->assertJsonPath('result.isError', true);
         $this->assertStringContainsString('The value field is required.', $response->json('result.content.0.text'));
     }
@@ -169,20 +184,21 @@ final class ShowTableTest extends TestCase
     public function test_boot_registered_deferred_tool_uses_safe_responses(): void
     {
         $token = $this->actor()->createToken('Write', ['write'])->plainTextToken;
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
         config(['cmf-agent.test_defer_boot_tool' => true]);
         $resolutions = 0;
         $this->app->resolving(BootWriteTool::class, static function () use (&$resolutions): void {
             $resolutions++;
         });
 
-        $names = collect($this->listMcpTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
+        $names = collect($this->listRegisteredTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
         $this->assertContains('execute_tools', $names);
-        $this->assertNotContains('show-table', $names, 'write-only 不得看到只读工具');
-        $this->assertNotContains('search_tools', $names, 'write-only 不得看到只读工具');
+        // 延迟注册的写工具与常驻的只读工具同时可见：可见性只看角色，不看令牌。
+        $this->assertContains('show-table', $names);
         $this->assertSame(0, $resolutions);
 
-        $response = $this->callMcpTool($token, 'execute_tools', [
+        $response = $this->callRegisteredTool($token, 'execute_tools', [
             'calls' => [['name' => 'boot-write-tool', 'arguments' => ['value' => 'fail']]],
         ])->assertOk();
         $this->assertStringStartsWith('text/event-stream', $response->headers->get('Content-Type'));
@@ -202,7 +218,8 @@ final class ShowTableTest extends TestCase
         $actor = $this->actor();
         $readToken = $actor->createToken('Read', ['read'])->plainTextToken;
         $writeToken = $actor->createToken('Write', ['write'])->plainTextToken;
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
         $this->app->alias(ListTools::class, 'test.stock.mcp.list');
         $this->app->alias(CallTool::class, 'test.stock.mcp.call');
         $this->assertTrue(class_exists(ListTools::class));
@@ -216,9 +233,9 @@ final class ShowTableTest extends TestCase
         config(['cmf-agent.test_reregister_stock_methods' => $methods]);
         $this->withHeader('X-Server-Test', 'boot-transport');
 
-        $this->listMcpTools($readToken)->assertOk()->assertJsonCount(1, 'result.tools');
-        $this->callMcpTool($readToken, 'boot-write-tool', ['value' => 'fail'])->assertStatus(400);
-        $this->callMcpTool($writeToken, 'boot-write-tool', ['value' => 'fail'])->assertOk()
+        $this->listRegisteredTools($readToken)->assertOk()->assertJsonCount(1, 'result.tools');
+        $this->callRegisteredTool($readToken, 'boot-write-tool', ['value' => 'fail'])->assertStatus(400);
+        $this->callRegisteredTool($writeToken, 'boot-write-tool', ['value' => 'fail'])->assertOk()
             ->assertJsonPath('result.isError', true)
             ->assertJsonPath('result.content.0.text', '工具执行失败。')
             ->assertDontSee('Private boot tool failure');
@@ -238,7 +255,8 @@ final class ShowTableTest extends TestCase
     public function test_custom_binding_of_stock_method_resolves_before_mcp_request_binding(): void
     {
         $token = $this->actor()->createToken('Write', ['write'])->plainTextToken;
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
         $requestWasBound = null;
         $this->app->singleton(ListTools::class, static function ($app) use (&$requestWasBound): Ping {
             $requestWasBound = $app->bound('mcp.request');
@@ -246,29 +264,34 @@ final class ShowTableTest extends TestCase
             return new Ping;
         });
 
-        $this->listMcpTools($token)->assertOk()->assertJsonMissingPath('result.tools');
+        $this->listRegisteredTools($token)->assertOk()->assertJsonMissingPath('result.tools');
         $this->assertFalse($requestWasBound);
     }
 
     public function test_server_boot_can_replace_the_stock_tool_list_handler(): void
     {
         $token = $this->actor()->createToken('Write', ['write'])->plainTextToken;
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
         config(['cmf-agent.test_replace_tool_list' => true]);
 
-        $this->listMcpTools($token)->assertOk()->assertJsonMissingPath('result.tools');
-        $this->callMcpTool($token, 'boot-write-tool', ['value' => 'fail'])->assertOk()
+        $this->listRegisteredTools($token)->assertOk()->assertJsonMissingPath('result.tools');
+        $this->callRegisteredTool($token, 'boot-write-tool', ['value' => 'fail'])->assertOk()
             ->assertJsonPath('result.content.0.text', '工具执行失败。');
     }
 
     public function test_packstub_server_excludes_plain_laravel_tools_without_agent_authorization(): void
     {
         $token = $this->actor()->createToken('Write', ['write'])->plainTextToken;
-        Mcp::web('/mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        Mcp::web('/custom-mcp', CustomAgentServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-mcp';
 
-        $names = collect($this->listMcpTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
-        $this->assertSame(['boot-write-tool'], $names);
-        $this->callMcpTool($token, 'standalone-tool', [])->assertStatus(400)
+        $names = collect($this->listRegisteredTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
+        // 只有 CMF/Agent 工具注册：普通 Laravel MCP 工具（StandaloneTool）一律排除。
+        $this->assertNotContains('standalone-tool', $names);
+        $this->assertContains('boot-write-tool', $names);
+        $this->assertContains('show-table', $names);
+        $this->callRegisteredTool($token, 'standalone-tool', [])->assertStatus(400)
             ->assertJsonPath('error.message', 'Tool [standalone-tool] not found.');
     }
 
@@ -381,27 +404,9 @@ final class ShowTableTest extends TestCase
         return TestUser::query()->create(['name' => 'Visible actor', 'email' => 'table@example.test', 'password' => 'test-only', 'abilities' => []]);
     }
 
-    private function listMcpTools(string $token): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
-
-        return $this->postJson('/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'], [
-            'Authorization' => 'Bearer '.$token, 'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
-
     private function callTable(string $token): TestResponse
     {
         return $this->callMcpTool($token, 'show-table', ['table' => 'test-users', 'title' => 'Users', 'limit' => 1]);
     }
 
-    private function callMcpTool(string $token, string $tool, array $arguments): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
-
-        return $this->postJson('/mcp', [
-            'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
-            'params' => ['name' => $tool, 'arguments' => $arguments],
-        ], ['Authorization' => 'Bearer '.$token, 'Accept' => 'application/json, text/event-stream']);
-    }
 }

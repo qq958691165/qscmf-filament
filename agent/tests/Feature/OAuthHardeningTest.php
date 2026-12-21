@@ -77,20 +77,26 @@ final class OAuthHardeningTest extends TestCase
         $this->assertStringNotContainsString('type="checkbox"', (string) $html);
     }
 
-    public function test_one_confirmation_grants_only_role_permitted_tools_in_scope(): void
+    public function test_one_confirmation_grants_the_current_roles_tools_without_a_snapshot(): void
     {
+        $actor = $this->actor();
         $client = $this->registerClient();
         [$verifier, $challenge] = $this->pkce();
-        $this->actingAs($this->actor(), 'web');
+        $this->actingAs($actor, 'web');
 
         $code = $this->approve($client, $challenge, 'read');
         $token = $this->exchange($client, $code, $verifier)->assertOk();
         $access = (string) $token->json('access_token');
 
-        // Read role: the read-only tool is callable, the write tool is not included.
+        // 一次确认之后，清单就是当前角色允许的全部工具：读写都由角色决定，不由令牌决定。
         $this->mcp($access)->assertOk()
             ->assertJsonFragment(['name' => 'registered_test_tool'])
-            ->assertJsonMissing(['name' => 'writing_test_tool']);
+            ->assertJsonFragment(['name' => 'writing_test_tool']);
+
+        // 角色收紧（失去 Manage:AgentToken）：同一令牌立刻被 403 拒绝，不需要重新授权，
+        // 也不会靠重新登录恢复。
+        $actor->update(['abilities' => []]);
+        $this->mcp($access)->assertForbidden();
     }
 
     public function test_authorization_code_replay_also_revokes_a_rotated_successor(): void
@@ -344,22 +350,22 @@ final class OAuthHardeningTest extends TestCase
         ]);
     }
 
+    /** 业务工具清单只能经 cmf_list_tools 取得；未授权或令牌失效仍是 401。 */
     private function mcp(?string $token = null): TestResponse
     {
         $this->app['auth']->forgetGuards();
         $this->flushSession();
-        $headers = ['Accept' => 'application/json, text/event-stream'];
 
-        if ($token !== null) {
-            $headers['Authorization'] = 'Bearer '.$token;
+        if ($token === null) {
+            return $this->postJson('/mcp', [
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'tools/call',
+                'params' => ['name' => 'cmf_list_tools', 'arguments' => (object) []],
+            ], ['Accept' => 'application/json, text/event-stream']);
         }
 
-        return $this->postJson('/mcp', [
-            'jsonrpc' => '2.0',
-            'id' => 1,
-            'method' => 'tools/list',
-            'params' => [],
-        ], $headers);
+        return $this->listMcpTools($token);
     }
     /**
      * 临时注册 deleting 监听器并在结束后恢复原有监听器，避免污染同进程后续用例。
