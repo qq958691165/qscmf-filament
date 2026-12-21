@@ -41,6 +41,9 @@ final class AgentPlugin implements Plugin
      */
     public const MANUAL_TOKEN_PAGE = 'Manage:AgentToken:Manual';
 
+    /** Whether this plugin instance configured the panel's Packstub chat integration. */
+    private bool $managesPanel = false;
+
     public static function make(): static
     {
         return app(self::class);
@@ -51,11 +54,19 @@ final class AgentPlugin implements Plugin
         return self::ID;
     }
 
+    /** Whether this plugin instance configured the panel's Packstub chat integration. */
+    public function managesAgentPanel(): bool
+    {
+        return $this->managesPanel;
+    }
+
     public function register(Panel $panel): void
     {
         if (! self::supportsPanel($panel) || $panel->hasPlugin('packstub-agents')) {
             return;
         }
+
+        $this->managesPanel = true;
 
         $panel->plugin(AgentsPlugin::make()
             ->name(config('cmf-agent.name'))

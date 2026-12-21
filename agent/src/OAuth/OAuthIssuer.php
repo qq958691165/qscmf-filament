@@ -601,7 +601,13 @@ final class OAuthIssuer
 
                 $scopes = (array) $row->scopes;
                 $tools = (array) $row->tools;
-                $abilities = (array) $row->abilities;
+                $split = self::splitInternalAbilities((array) $row->abilities);
+
+                if ($split['confirmedTtl'] !== null && $split['confirmedTtl'] !== $this->refreshTokenTtlDays()) {
+                    throw new ConfirmedRefreshPolicyChanged((string) $row->chain_id);
+                }
+
+                $abilities = $split['abilities'];
 
                 // Rotate: revoke the previous access token and mark the row consumed.
                 $this->revoker()->revokeAccessTokenId($row->access_token_id);
@@ -618,6 +624,15 @@ final class OAuthIssuer
                     refreshGrantAlreadyPresent: true,
                 );
             }, 3);
+        } catch (ConfirmedRefreshPolicyChanged $changed) {
+            // A legacy row that carried the internal confirmed lifetime is a
+            // dead grant once the configured lifetime drifts: end the chain
+            // outside the rolled-back transaction so it cannot be revived.
+            $this->revoker()->revokeChain($changed->chainId);
+
+            $this->log('reuse_detected', $clientId, null, ['reason' => 'refresh_policy_changed']);
+
+            throw new OAuthException('invalid_grant', 'The confirmed refresh lifetime changed for this authorization.');
         } catch (RefreshInvalidGrant $invalid) {
             // Ending the chain happens in its own committed transaction AFTER this read
             // transaction has unwound — never "update then throw", which would roll the
@@ -791,6 +806,10 @@ final class OAuthIssuer
     {
         $ttlMinutes = max(1, (int) config('cmf-agent.oauth.access_token_ttl_minutes', 60));
 
+        // Internal issuance markers are never written to an access token or an
+        // OAuth row, even when a legacy row still carries one.
+        $abilities = self::splitInternalAbilities($abilities)['abilities'];
+
         $newToken = $user->createToken(
             \Illuminate\Support\Str::limit('oauth:'.$clientName, 60, ''),
             $abilities,
@@ -845,6 +864,35 @@ final class OAuthIssuer
     private function freshChainId(): string
     {
         return bin2hex(random_bytes(20));
+    }
+
+    /**
+     * Separate internal issuance markers (the confirmed refresh lifetime) from
+     * the abilities that are safe to persist on access tokens.
+     *
+     * @param  array<int, mixed>  $abilities
+     * @return array{abilities: list<string>, confirmedTtl: int|null}
+     */
+    private static function splitInternalAbilities(array $abilities): array
+    {
+        $clean = [];
+        $confirmedTtl = null;
+
+        foreach ($abilities as $ability) {
+            if (! is_string($ability)) {
+                continue;
+            }
+
+            if (str_starts_with($ability, self::CONFIRMED_REFRESH_PREFIX)) {
+                $confirmedTtl = (int) substr($ability, strlen(self::CONFIRMED_REFRESH_PREFIX));
+
+                continue;
+            }
+
+            $clean[] = $ability;
+        }
+
+        return ['abilities' => $clean, 'confirmedTtl' => $confirmedTtl];
     }
 
     /**

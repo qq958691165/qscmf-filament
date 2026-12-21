@@ -22,6 +22,7 @@ use Quansitech\Cmf\Agent\OAuth\Models\OAuthAuthCode;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
+use Quansitech\Cmf\Agent\OAuth\OAuthIssuer;
 use Quansitech\Cmf\Agent\OAuth\Support\Pkce;
 use Quansitech\Cmf\Agent\Pages\AgentGuide;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Models\TestUser;
@@ -457,6 +458,67 @@ final class OAuthAuthorizationManagementTest extends TestCase
         $this->assertTrue($firstRow->refresh_expires_at?->equalTo($originalExpiry));
         $this->assertTrue($secondRow->refresh_expires_at?->equalTo(now()->addDays(5)));
         $this->assertFalse($secondRow->refresh_expires_at?->equalTo($originalExpiry));
+    }
+
+    public function test_refresh_strips_legacy_internal_ability_marker_from_the_rotated_tokens(): void
+    {
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 1]);
+        $client = $this->registerClient();
+        $actor = $this->actor();
+        [, $firstRow, $firstToken] = $this->grant($actor, $client, 'read offline_access');
+        $prefix = $this->confirmedRefreshPrefix();
+
+        // 旧版本签发的行可能把内部 TTL 标记写进了 OAuthToken 与 PAT 的 abilities。
+        $legacyAbilities = array_values(array_unique([...(array) $firstRow->abilities, $prefix.'1']));
+        OAuthToken::query()->whereKey($firstRow->getKey())->update(['abilities' => $legacyAbilities]);
+        PersonalAccessToken::query()->whereKey($firstRow->access_token_id)->update(['abilities' => $legacyAbilities]);
+
+        $this->actingAs($actor, 'web');
+        $rotated = $this->refresh($client, (string) $firstToken->json('refresh_token'))->assertOk();
+        $this->assertNotNull($rotated->json('refresh_token'));
+
+        $newPat = PersonalAccessToken::findToken((string) $rotated->json('access_token'));
+        $this->assertNotNull($newPat);
+        $this->assertContains('offline_access', $newPat->abilities);
+        foreach ((array) $newPat->abilities as $ability) {
+            $this->assertFalse(is_string($ability) && str_starts_with($ability, $prefix));
+        }
+
+        $newRow = OAuthToken::query()->where('access_token_id', $newPat->getKey())->sole();
+        $this->assertContains('offline_access', $newRow->abilities);
+        foreach ((array) $newRow->abilities as $ability) {
+            $this->assertFalse(is_string($ability) && str_starts_with($ability, $prefix));
+        }
+    }
+
+    public function test_refresh_rejects_a_legacy_confirmed_lifetime_that_drifted_and_ends_the_chain(): void
+    {
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 2]);
+        $client = $this->registerClient();
+        $actor = $this->actor();
+        [$chain, $firstRow, $firstToken] = $this->grant($actor, $client, 'read offline_access');
+        $prefix = $this->confirmedRefreshPrefix();
+        $legacyAbilities = array_values(array_unique([...(array) $firstRow->abilities, $prefix.'2']));
+        OAuthToken::query()->whereKey($firstRow->getKey())->update(['abilities' => $legacyAbilities]);
+
+        $refreshToken = (string) $firstToken->json('refresh_token');
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 3]);
+        $this->actingAs($actor, 'web');
+        $this->refresh($client, $refreshToken)
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+
+        $this->assertSame(1, OAuthToken::query()->count());
+        $this->assertSame(0, PersonalAccessToken::query()->count());
+        $this->assertNotNull($chain->fresh()->revoked_at);
+        $this->assertNotNull($firstRow->fresh()->revoked_at);
+
+        config(['cmf-agent.oauth.refresh_token_ttl_days' => 2]);
+        $this->refresh($client, $refreshToken)
+            ->assertStatus(400)
+            ->assertJsonPath('error', 'invalid_grant');
+        $this->assertSame(1, OAuthToken::query()->count());
+        $this->assertSame(0, PersonalAccessToken::query()->count());
     }
 
     public function test_management_lists_a_legacy_null_refresh_expiry_chain_that_is_still_effective(): void
@@ -1338,6 +1400,14 @@ final class OAuthAuthorizationManagementTest extends TestCase
         $verifier = Pkce::random(50);
 
         return [$verifier, Pkce::challenge($verifier)];
+    }
+
+    private function confirmedRefreshPrefix(): string
+    {
+        $prefix = (new \ReflectionClass(OAuthIssuer::class))->getConstant('CONFIRMED_REFRESH_PREFIX');
+        $this->assertIsString($prefix);
+
+        return $prefix;
     }
 
     private function authorizeUrl(array $client, string $challenge, string $scope, ?string $state = 'state-1'): string

@@ -12,6 +12,7 @@ use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
 use Quansitech\Cmf\Agent\Support\CmfAgentToolCatalog;
 use Quansitech\Cmf\Agent\Support\CmfToolInvocation;
+use Quansitech\Cmf\Agent\Support\ProtectServerTools;
 
 final class CmfCallTool extends SystemTool
 {
@@ -23,6 +24,13 @@ final class CmfCallTool extends SystemTool
 
     protected function payload(Request $request): array
     {
+        if (! ProtectServerTools::servesFixedEntry()) {
+            return [
+                'ok' => false,
+                'message' => __('Tool [:name] is not available on this server.', ['name' => 'cmf_call_tool']),
+            ];
+        }
+
         $name = (string) $request->get('tool_name', '');
         $tool = CmfAgentToolCatalog::find($name);
 

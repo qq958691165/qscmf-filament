@@ -34,6 +34,7 @@ use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\AdminPanelProvider;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\AgentTablePanelProvider;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\CustomAgentServer;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\CustomCmfAgentServer;
+use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\CustomSystemToolServer;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\WritingTestTool;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Providers\StandaloneMcpServer;
 use Quansitech\Cmf\Agent\Tests\Fixtures\Tools\BootWriteTool;
@@ -138,6 +139,36 @@ final class ShowTableTest extends TestCase
         $this->callRegisteredTool($token, 'writing_test_tool')->assertStatus(400)
             ->assertJsonPath('error.message', 'Tool [writing_test_tool] not found.');
         $this->assertSame('Visible actor', $actor->fresh()->name);
+    }
+
+    public function test_custom_server_exposing_cmf_call_tool_cannot_bypass_the_fixed_entry_point_token_guard(): void
+    {
+        $actor = $this->actor();
+        $readToken = $actor->createToken('Read', ['read'])->plainTextToken;
+        $writeToken = $actor->createToken('Write', ['write'])->plainTextToken;
+        Agents::useTools([WritingTestTool::class]);
+        Mcp::web('/custom-system-tool-mcp', CustomSystemToolServer::class)->middleware(config('packstub-agents.mcp.middleware'));
+        $this->mcpPath = '/custom-system-tool-mcp';
+
+        // 自挂 AgentServer 不是固定 CMF 入口：SystemTool 一律不暴露，任何令牌都列不出、调不到。
+        foreach ([$readToken, $writeToken] as $token) {
+            $names = collect($this->listRegisteredTools($token)->assertOk()->json('result.tools'))->pluck('name')->all();
+            $this->assertNotContains('cmf_call_tool', $names);
+        }
+
+        $this->callRegisteredTool($readToken, 'cmf_call_tool', [
+            'tool_name' => 'writing_test_tool',
+            'arguments' => [],
+        ])->assertStatus(400)
+            ->assertJsonPath('error.message', 'Tool [cmf_call_tool] not found.');
+        $this->assertSame('Visible actor', $actor->fresh()->name);
+
+        // 固定 CMF 入口保持 cmf_call_tool 原有语义，read 令牌仍按实时角色调用业务工具。
+        $this->mcpPath = '/mcp';
+        $fixedNames = collect($this->listRegisteredTools($readToken)->assertOk()->json('result.tools'))->pluck('name')->all();
+        $this->assertContains('cmf_call_tool', $fixedNames);
+        $this->callMcpTool($readToken, 'writing_test_tool', [])->assertOk()->assertJsonPath('result.isError', false);
+        $this->assertSame('Updated by tool', $actor->fresh()->name);
     }
 
     public function test_boot_registered_write_tool_preserves_metadata_and_receives_the_mcp_request(): void

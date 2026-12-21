@@ -6,6 +6,7 @@ namespace Quansitech\Cmf\Agent;
 
 use Filament\Facades\Filament;
 use Filament\Support\Facades\FilamentView;
+use Filament\View\PanelsRenderHook;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\View\View;
@@ -131,6 +132,7 @@ final class CmfAgentServiceProvider extends ServiceProvider
 
         $this->loadViewsFrom(__DIR__.'/../resources/views', 'cmf-agent');
         $this->registerChatPrestartHook();
+        $this->registerTopbarAskButtonHook();
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
 
         // Registered at boot so the cache / rate-limiter services are already bound;
@@ -293,6 +295,34 @@ final class CmfAgentServiceProvider extends ServiceProvider
                 return view('cmf-agent::chat.prestart', ['prestartUrl' => $url]);
             },
             scopes: Chat::class,
+        );
+    }
+
+    /**
+     * 顶栏 CMF 助手按钮：Filament 的 SPA 导航会保留带 x-persist 的顶栏右区，
+     * 服务端首屏渲染的隐藏条件不会随导航刷新。这里在同一槽位输出可响应
+     * livewire:navigated 的按钮，并隐藏 vendor 在持久区内渲染的旧按钮。
+     * 仅在我们自己配置了 Packstub 聊天集成的面板生效。
+     */
+    private function registerTopbarAskButtonHook(): void
+    {
+        FilamentView::registerRenderHook(
+            PanelsRenderHook::GLOBAL_SEARCH_BEFORE,
+            static function (): View|string {
+                $panel = Filament::getCurrentPanel();
+
+                if ($panel === null || ! AgentPlugin::supportsPanel($panel) || ! $panel->hasPlugin(AgentPlugin::ID)) {
+                    return '';
+                }
+
+                $plugin = $panel->getPlugin(AgentPlugin::ID);
+
+                if (! $plugin instanceof AgentPlugin || ! $plugin->managesAgentPanel()) {
+                    return '';
+                }
+
+                return view('cmf-agent::partials.topbar-ask');
+            },
         );
     }
 
