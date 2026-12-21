@@ -417,10 +417,10 @@ final class ResourceWriteToolsTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
-    // MCP：逐工具授权（require_explicit_scope）
+    // MCP：写工具按当前角色现算（逐工具授权已取消）
     // ---------------------------------------------------------------------
 
-    public function test_mcp_write_tools_require_explicit_tool_scope(): void
+    public function test_mcp_write_tools_do_not_require_an_explicit_tool_scope(): void
     {
         $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
         $createName = $slug.'_create';
@@ -429,29 +429,44 @@ final class ResourceWriteToolsTest extends TestCase
 
         $user = $this->actor();
 
-        // 宽令牌（无 tool: 逐工具范围）：写工具一律不列出，只读工具照常。
-        $broad = $user->createToken('broad', ['write', 'read'])->plainTextToken;
-        $broadNames = $this->mcpToolNames($this->listMcpTools($broad));
-        $this->assertContains($listName, $broadNames);
-        $this->assertNotContains($createName, $broadNames);
-        $this->assertNotContains($updateName, $broadNames);
+        // 普通令牌（不带 read/write，也不点名任何工具）：角色允许时写工具照常列出。
+        // require_explicit_scope 已废弃为无操作的兼容项，宿主默认配置下同样可用。
+        $plain = $user->createToken('plain', [])->plainTextToken;
+        $plainNames = $this->mcpToolNames($this->listMcpTools($plain));
+        $this->assertContains($listName, $plainNames);
+        $this->assertContains($createName, $plainNames);
+        $this->assertContains($updateName, $plainNames);
 
-        // 点名 create 的令牌：只列出 create，不列出 update。
-        $scoped = $user->createToken('scoped', ['write', 'read', 'tool:'.$createName])->plainTextToken;
-        $scopedNames = $this->mcpToolNames($this->listMcpTools($scoped));
-        $this->assertContains($createName, $scopedNames);
-        $this->assertNotContains($updateName, $scopedNames);
-
-        // 点名后可实际写入。
-        $response = $this->callMcpTool($scoped, $createName, [
+        $response = $this->callMcpTool($plain, $createName, [
             'title' => 'MCP 写入',
             'status' => 'live',
         ]);
-        $response->assertOk();
+        $response->assertOk()->assertJsonPath('result.isError', false);
         $payload = json_decode((string) $response->json('result.content.0.text'), true);
         $this->assertIsArray($payload);
         $this->assertSame('MCP 写入', $payload['record']['title']);
         $this->assertSame(1, WritableItem::query()->where('title', 'MCP 写入')->count());
+    }
+
+    public function test_mcp_write_tools_follow_the_current_role_not_the_token(): void
+    {
+        $slug = ResourceToolRegistry::toolNamePrefix(WritableTestResource::class);
+        $createName = $slug.'_create';
+
+        $user = $this->actor();
+        $token = $user->createToken('plain', [])->plainTextToken;
+        $this->assertContains($createName, $this->mcpToolNames($this->listMcpTools($token)));
+
+        // 角色收紧（失去 write 能力）：同一令牌立刻列不出、也调不了写工具，工具本身不执行。
+        $this->grantPolicies(write: false);
+        $this->assertNotContains($createName, $this->mcpToolNames($this->listMcpTools($token)));
+        $this->callMcpTool($token, $createName, ['title' => '不该写入', 'status' => 'live'])
+            ->assertOk()->assertJsonPath('result.isError', true);
+        $this->assertSame(0, WritableItem::query()->where('title', '不该写入')->count());
+
+        // 角色放宽：同一令牌立刻恢复，不需要重新授权。
+        $this->grantPolicies(write: true);
+        $this->assertContains($createName, $this->mcpToolNames($this->listMcpTools($token)));
     }
 
     // ---------------------------------------------------------------------
@@ -2464,42 +2479,8 @@ final class ResourceWriteToolsTest extends TestCase
         return $this->makeUser();
     }
 
-    private function listMcpTools(string $token): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
 
-        return $this->postJson('/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
 
-    /**
-     * @param  array<string, mixed>  $arguments
-     */
-    private function callMcpTool(string $token, string $tool, array $arguments): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
-
-        return $this->postJson('/mcp', [
-            'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
-            'params' => ['name' => $tool, 'arguments' => $arguments],
-        ], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function mcpToolNames(TestResponse $response): array
-    {
-        return array_values(array_map(
-            static fn (array $tool): string => (string) ($tool['name'] ?? ''),
-            (array) $response->json('result.tools'),
-        ));
-    }
 
     public function test_update_schema_marks_business_fields_optional_while_create_keeps_required(): void
     {

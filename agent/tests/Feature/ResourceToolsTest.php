@@ -444,19 +444,19 @@ final class ResourceToolsTest extends TestCase
     // 令牌 scope / 撤销（建议B：真实入口 /mcp）
     // ---------------------------------------------------------------------
 
-    public function test_mcp_token_scope_limits_generated_tools_to_named_tool(): void
+    public function test_mcp_token_scope_no_longer_narrows_generated_tools(): void
     {
         $actor = $this->actor();
         $slug = ResourceToolRegistry::toolNamePrefix(TableTestResource::class);
         $token = $actor->createToken('Scoped', ['read', 'tool:'.$slug.'_list'])->plainTextToken;
 
+        // 逐工具授权已取消：点名了某个工具的令牌与普通令牌看到的是同一份实时清单。
         $names = $this->mcpToolNames($this->listMcpTools($token)->assertOk());
         $this->assertContains($slug.'_list', $names);
-        $this->assertNotContains($slug.'_get', $names);
+        $this->assertContains($slug.'_get', $names);
 
-        // 调用未被 tool:{name} 覆盖的工具应被令牌拒绝（服务端在协议层返回 400，工具不会执行）。
         $this->callMcpTool($token, $slug.'_get', ['id' => $actor->getKey()])
-            ->assertStatus(400);
+            ->assertOk()->assertJsonPath('result.isError', false);
     }
 
     public function test_mcp_revoking_viewany_hides_generated_tools_at_real_entry(): void
@@ -492,16 +492,20 @@ final class ResourceToolsTest extends TestCase
             ->assertJsonPath('result.content.0.text', '无权查看该记录。');
     }
 
-    public function test_mcp_write_only_token_cannot_list_or_call_read_only_generated_tool(): void
+    public function test_mcp_role_denial_hides_read_only_generated_tools(): void
     {
-        // read 与 write 相互独立：write-only 令牌不能列出或调用只读生成工具。
+        // 令牌形态不再决定清单：write-only 令牌同样能看到角色允许的只读工具。
         $actor = $this->actor();
         $token = $actor->createToken('Write', ['write'])->plainTextToken;
         $slug = ResourceToolRegistry::toolNamePrefix(TableTestResource::class);
 
-        $this->assertNotContains($slug.'_list', $this->mcpToolNames($this->listMcpTools($token)->assertOk()));
+        $this->assertContains($slug.'_list', $this->mcpToolNames($this->listMcpTools($token)->assertOk()));
 
-        $this->callMcpTool($token, $slug.'_list', ['page' => 1])->assertStatus(400);
+        // 真正让工具消失的是当前角色失去 viewAny，而不是令牌里没有 read。
+        $this->grantPolicies(viewAny: false, view: true);
+        $this->assertNotContains($slug.'_list', $this->mcpToolNames($this->listMcpTools($token)->assertOk()));
+        $this->callMcpTool($token, $slug.'_list', ['page' => 1])
+            ->assertOk()->assertJsonPath('result.isError', true);
     }
 
     // ---------------------------------------------------------------------
@@ -867,42 +871,8 @@ final class ResourceToolsTest extends TestCase
         return $this->makeUser();
     }
 
-    private function listMcpTools(string $token): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
 
-        return $this->postJson('/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
 
-    /**
-     * @param  array<string, mixed>  $arguments
-     */
-    private function callMcpTool(string $token, string $tool, array $arguments): TestResponse
-    {
-        $this->app['auth']->forgetGuards();
-
-        return $this->postJson('/mcp', [
-            'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
-            'params' => ['name' => $tool, 'arguments' => $arguments],
-        ], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function mcpToolNames(TestResponse $response): array
-    {
-        return array_values(array_map(
-            static fn (array $tool): string => (string) ($tool['name'] ?? ''),
-            (array) $response->json('result.tools'),
-        ));
-    }
 
     // ---------------------------------------------------------------------
     // 第六轮：columns_bypass 运行时接线 + 全局/资源 per_page_max 取 min

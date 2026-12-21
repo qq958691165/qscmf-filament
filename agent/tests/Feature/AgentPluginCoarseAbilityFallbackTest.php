@@ -185,18 +185,4 @@ final class AgentPluginCoarseAbilityFallbackTest extends TestCase
         ]);
     }
 
-    private function callMcpTool(string $token, string $tool, array $arguments): \Illuminate\Testing\TestResponse
-    {
-        $this->app['auth']->forgetGuards();
-
-        return $this->postJson('/mcp', [
-            'jsonrpc' => '2.0',
-            'id' => 1,
-            'method' => 'tools/call',
-            'params' => ['name' => $tool, 'arguments' => $arguments],
-        ], [
-            'Authorization' => 'Bearer '.$token,
-            'Accept' => 'application/json, text/event-stream',
-        ]);
-    }
 }

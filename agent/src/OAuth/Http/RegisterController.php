@@ -51,7 +51,7 @@ final class RegisterController
             'client_name' => $client->name,
             'redirect_uris' => $client->redirectUris(),
             'grant_types' => $client->grantTypes(),
-            'response_types' => ['code'],
+            'response_types' => in_array('authorization_code', $client->grantTypes(), true) ? ['code'] : [],
             'token_endpoint_auth_method' => $client->token_endpoint_auth_method,
             'scope' => implode(' ', \Quansitech\Cmf\Agent\OAuth\OAuthIssuer::SCOPES),
         ];
@@ -75,7 +75,9 @@ final class RegisterController
             throw new OAuthException('invalid_client_metadata', 'client_name must be a string of at most 255 characters.');
         }
 
-        $redirectUris = $request->input('redirect_uris');
+        // 只用设备授权码的客户端没有回调地址，可以不传 redirect_uris；
+        // 带 authorization_code 的客户端由 OAuthClientRegistry 要求至少一个。
+        $redirectUris = $request->input('redirect_uris', []);
 
         if (! is_array($redirectUris)) {
             throw new OAuthException('invalid_client_metadata', 'redirect_uris must be an array of strings.');
@@ -116,8 +118,8 @@ final class RegisterController
         $responseTypes = $request->input('response_types');
 
         if ($responseTypes !== null) {
-            if (! is_array($responseTypes) || $responseTypes !== ['code']) {
-                throw new OAuthException('invalid_client_metadata', 'Only response_types=["code"] is supported.');
+            if (! is_array($responseTypes) || ($responseTypes !== [] && $responseTypes !== ['code'])) {
+                throw new OAuthException('invalid_client_metadata', 'Only response_types=[] or ["code"] are supported.');
             }
         }
     }

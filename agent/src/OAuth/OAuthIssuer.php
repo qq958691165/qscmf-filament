@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Quansitech\Cmf\Agent\OAuth;
 
+use Filament\Models\Contracts\HasTenants;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
@@ -12,9 +14,9 @@ use Laravel\Sanctum\PersonalAccessToken;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthAuthCode;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthClient;
+use Quansitech\Cmf\Agent\OAuth\Models\OAuthDeviceCode;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\OAuth\Support\Pkce;
-use Packstub\Agents\Support\AgentTokens;
 use RuntimeException;
 
 /**
@@ -28,15 +30,21 @@ use RuntimeException;
  * a replay can revoke exactly that one authorization's live tokens instead of
  * guessing by (client, user) and collaterally revoking unrelated grants.
  *
- * The consent screen snapshots the tool names the person's current role allows
- * within the requested read/write scopes. OAuthIssuer stores those names and
- * resolves their tool abilities while the person is authenticated; the token
- * endpoint itself carries no session. Later role checks still run on every MCP
- * call, so this snapshot can only narrow access below the role's current grant.
+ * Authorization names a client and a person. Tool eligibility is never
+ * snapshotted: the MCP catalog checks the current user, tenant and role on
+ * every list, schema lookup and call. The token therefore carries no
+ * read/write grant and no tool list: `read` and `write` are still accepted in
+ * the `scope` parameter for protocol compatibility with existing clients, but
+ * they are not written into the token and never widen or narrow anything.
  */
 final class OAuthIssuer
 {
-    /** @var list<string> */
+    /**
+     * Scopes accepted by the protocol. `read` and `write` are legacy names: they
+     * are parsed so old clients keep working, but they grant nothing on their own.
+     *
+     * @var list<string>
+     */
     public const SCOPES = ['read', 'write', 'offline_access', 'tools'];
 
     private const OFFLINE_ACCESS_ABILITY = 'offline_access';
@@ -45,6 +53,291 @@ final class OAuthIssuer
     private const CONFIRMED_REFRESH_PREFIX = 'confirmed_refresh:';
 
     public function __construct(private readonly ?AuthorizationRevoker $revoker = null) {}
+
+    public function startDeviceAuthorization(OAuthClient $client, array $scopes, ?string $tenantSlug = null): array
+    {
+        $scopes = $this->normalizeScopes(implode(' ', $scopes));
+        $abilities = $this->abilitiesFor($scopes, [], $tenantSlug);
+        if ($this->willIssueRefreshToken($scopes, $client)) {
+            $abilities[] = self::OFFLINE_ACCESS_ABILITY;
+            $abilities[] = self::CONFIRMED_REFRESH_PREFIX.$this->refreshTokenTtlDays();
+        }
+        $deviceCode = Pkce::random(32);
+        $lifetime = max(60, (int) config('cmf-agent.oauth.device_code_ttl_seconds', 600));
+        $userCode = $this->storeDeviceCode($client, $scopes, $abilities, $tenantSlug, $deviceCode, $lifetime);
+
+        return [
+            'device_code' => $deviceCode,
+            'user_code' => $userCode,
+            'expires_in' => $lifetime,
+            'interval' => max(1, (int) config('cmf-agent.oauth.device_poll_interval_seconds', 5)),
+        ];
+    }
+
+    /**
+     * 用户码全局唯一：碰撞时重新生成再插入，而不是把第二条授权写成同一个码。
+     *
+     * @param  array<int, string>  $scopes
+     * @param  list<string>  $abilities
+     */
+    private function storeDeviceCode(
+        OAuthClient $client,
+        array $scopes,
+        array $abilities,
+        ?string $tenantSlug,
+        string $deviceCode,
+        int $lifetime,
+    ): string {
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $userCode = strtoupper(self::freshUserCode());
+
+            try {
+                OAuthDeviceCode::query()->create([
+                    'device_code_hash' => hash('sha256', $deviceCode),
+                    'user_code_hash' => hash('sha256', $userCode),
+                    'client_id' => $client->client_id,
+                    'scopes' => array_values($scopes),
+                    'abilities' => $abilities,
+                    'tenant_slug' => $tenantSlug,
+                    'expires_at' => now()->addSeconds($lifetime),
+                ]);
+
+                return $userCode;
+            } catch (QueryException $exception) {
+                // 唯一约束撞车：换一个用户码重试。其它错误（例如设备码重复）照常抛出。
+                if (! $this->isUniqueViolation($exception)) {
+                    throw $exception;
+                }
+            }
+        }
+
+        throw new RuntimeException('Could not allocate a unique device confirmation code.');
+    }
+
+    private function isUniqueViolation(QueryException $exception): bool
+    {
+        $state = (string) ($exception->errorInfo[0] ?? '');
+        $driverCode = (int) ($exception->errorInfo[1] ?? 0);
+
+        // SQLite / PostgreSQL 用 SQLSTATE 23505 或消息里的 UNIQUE；MySQL 是 23000 + 1062。
+        return in_array($state, ['23505', '23000'], true)
+            || $driverCode === 1062
+            || str_contains(strtoupper($exception->getMessage()), 'UNIQUE');
+    }
+
+    public function findDeviceCode(string $deviceCode): ?OAuthDeviceCode
+    {
+        return OAuthDeviceCode::query()->where('device_code_hash', hash('sha256', $deviceCode))->first();
+    }
+
+    public function findUserCode(string $userCode): ?OAuthDeviceCode
+    {
+        return OAuthDeviceCode::query()
+            ->where('user_code_hash', hash('sha256', strtoupper(trim($userCode))))
+            ->first();
+    }
+
+    /**
+     * 设备码轮询状态。RFC 8628 §3.5：轮询比 interval 更快时返回 slow_down，客户端必须
+     * 把间隔再加 5 秒。last_polled_at 记录的是"真正生效"的上一次轮询（只有正常轮询才写，
+     * slow_down 自身不刷新它，否则客户端不停超速轮询会让它永远追不上）。
+     */
+    public function devicePollStatus(OAuthDeviceCode $row): array
+    {
+        $interval = max(1, (int) config('cmf-agent.oauth.device_poll_interval_seconds', 5));
+        $status = $this->deviceRowStatus($row);
+
+        if ($status !== 'authorization_pending') {
+            return ['status' => $status, 'interval' => $interval];
+        }
+
+        $lastPolledAt = $row->last_polled_at;
+        if ($lastPolledAt !== null && abs(now()->getTimestamp() - $lastPolledAt->getTimestamp()) < $interval) {
+            return ['status' => 'slow_down', 'interval' => $interval + 5];
+        }
+
+        $row->last_polled_at = now();
+        $row->save();
+
+        return ['status' => 'authorization_pending', 'interval' => $interval];
+    }
+
+    /**
+     * 设备码状态本身（不做限速）：兑换也必须用这一份，避免把轮询限速误用到兑换上。
+     */
+    public function deviceRowStatus(OAuthDeviceCode $row): string
+    {
+        if ($row->denied_at !== null) {
+            return 'access_denied';
+        }
+        if ($row->expires_at?->isPast()) {
+            return 'expired_token';
+        }
+        if ($row->user_id === null || $row->approved_at === null) {
+            return 'authorization_pending';
+        }
+        if ($row->consumed_at !== null) {
+            return 'expired_token';
+        }
+
+        return 'authorized';
+    }
+
+    /**
+     * 设备审批：与网页授权（AuthorizeController）同一套门禁在调用方先做过（令牌页开关、
+     * Manage:AgentToken、面板支持、租户归属），这里再做一次与用户无关的确定性校验。
+     *
+     * 同一个人重复审批是幂等的（页面刷新/双击），但已经换成别人审批、已拒绝、已兑换或
+     * 已过期的码一律拒绝——否则第二个人的审批会覆盖第一个人的授权主体。
+     */
+    public function approveDeviceCode(OAuthDeviceCode $row, Model $user): void
+    {
+        if ($row->expires_at?->isPast() || $row->denied_at !== null || $row->consumed_at !== null) {
+            throw new OAuthException('expired_token', 'This confirmation code can no longer be approved.');
+        }
+        if ($row->approved_at !== null) {
+            if ($row->user_type === $user->getMorphClass() && (string) $row->user_id === (string) $user->getKey()) {
+                return;
+            }
+            throw new OAuthException('access_denied', 'This confirmation code has already been approved by someone else.');
+        }
+        $row->user_id = $user->getKey();
+        $row->user_type = $user->getMorphClass();
+        $row->approved_at = now();
+        $row->save();
+    }
+
+    public function denyDeviceCode(OAuthDeviceCode $row): void
+    {
+        if ($row->consumed_at !== null) {
+            return;
+        }
+        $row->denied_at = now();
+        $row->save();
+    }
+
+    /**
+     * 租户归属校验：与网页授权（AuthorizeController::establishTenantContext）同一套判定——
+     * 设备码记下的 tenant_slug 必须非空，且审批人/兑换时的本人此刻能访问该租户。
+     *
+     * 审批（DeviceController）与兑换（exchangeDeviceCode）都调用它：审批之后租户成员关系
+     * 仍可能被收回，令牌不能在已失去访问权的工作区里落地。
+     *
+     * @param  callable(string): (\Illuminate\Database\Eloquent\Model|null)  $resolveTenant  按 slug 取租户模型
+     *
+     * @throws OAuthException
+     */
+    public function assertDeviceTenantAccess(OAuthDeviceCode $row, Model $user, callable $resolveTenant): void
+    {
+        $slug = $row->tenant_slug;
+
+        if (! is_string($slug) || trim($slug) === '') {
+            throw new OAuthException('access_denied', 'This client is not bound to a workspace.');
+        }
+
+        $tenant = $resolveTenant(trim($slug));
+
+        if (! $tenant instanceof Model) {
+            throw new OAuthException('access_denied', 'The workspace for this authorization could not be determined.');
+        }
+
+        if (! $user instanceof HasTenants || ! $user->canAccessTenant($tenant)) {
+            throw new OAuthException('access_denied', 'You may not access that workspace.');
+        }
+    }
+
+    public function exchangeDeviceCode(OAuthClient $client, string $deviceCode, array $scopes, ?callable $resolveTenant = null): array
+    {
+        $hash = hash('sha256', $deviceCode);
+        try {
+            return DB::transaction(function () use ($client, $hash, $scopes, $resolveTenant): array {
+                $row = OAuthDeviceCode::query()->where('device_code_hash', $hash)->lockForUpdate()->first();
+                if ($row === null || $row->client_id !== $client->client_id || $row->consumed_at !== null) {
+                    throw new OAuthException('invalid_grant', 'The device code is invalid or has already been used.');
+                }
+                $status = $this->deviceRowStatus($row);
+                if ($status === 'access_denied') {
+                    throw new OAuthException('access_denied', 'The user denied this device authorization.');
+                }
+                if ($status === 'expired_token') {
+                    throw new OAuthException('expired_token', 'The device code has expired.');
+                }
+                if ($status !== 'authorized') {
+                    throw new OAuthException('authorization_pending', 'The user has not approved the device yet.');
+                }
+                $userClass = (string) $row->user_type;
+                $user = $userClass !== '' && class_exists($userClass)
+                    ? $userClass::query()->whereKey($row->user_id)->first()
+                    : null;
+                if (! $user instanceof Model) {
+                    throw new OAuthException('invalid_grant', 'The authorizing user is no longer available.');
+                }
+                if ($resolveTenant !== null) {
+                    $this->assertDeviceTenantAccess($row, $user, $resolveTenant);
+                }
+                $row->consumed_at = now();
+                $row->save();
+                $chainId = $this->freshChainId();
+                OAuthChain::query()->create([
+                    'chain_id' => $chainId,
+                    'client_id' => $client->client_id,
+                    'user_id' => $user->getKey(),
+                    'user_type' => $user->getMorphClass(),
+                ]);
+                $confirmedTtl = null;
+                $abilities = [];
+                foreach ((array) ($row->abilities ?? []) as $ability) {
+                    if (! is_string($ability)) { continue; }
+                    if (str_starts_with($ability, self::CONFIRMED_REFRESH_PREFIX)) {
+                        $confirmedTtl = (int) substr($ability, strlen(self::CONFIRMED_REFRESH_PREFIX));
+                        continue;
+                    }
+                    $abilities[] = $ability;
+                }
+                if ($confirmedTtl !== null && $confirmedTtl !== $this->refreshTokenTtlDays()) {
+                    throw new ConfirmedRefreshPolicyChanged('');
+                }
+                if ($this->willIssueRefreshToken($scopes, $client) && ! in_array(self::OFFLINE_ACCESS_ABILITY, $abilities, true)) {
+                    $abilities[] = self::OFFLINE_ACCESS_ABILITY;
+                }
+                $result = $this->issueTokenFor(
+                    $user,
+                    $client->client_id,
+                    (string) $client->name,
+                    (array) ($row->scopes ?? $scopes),
+                    [],
+                    $abilities,
+                    $chainId,
+                    false,
+                    $client->allowsGrant('refresh_token'),
+                );
+                $this->log('device_token', $client->client_id, (int) $user->getKey(), ['chain_id' => $chainId]);
+                return $result;
+            });
+        } catch (ConfirmedRefreshPolicyChanged) {
+            // Match authorization-code exchange: a drifted promise is a hard
+            // failure, and restoring config cannot make the same code usable.
+            OAuthDeviceCode::query()
+                ->where('device_code_hash', $hash)
+                ->whereNull('consumed_at')
+                ->update(['consumed_at' => now()]);
+            $this->log('reuse_detected', $client->client_id, null, ['reason' => 'device_refresh_policy_changed']);
+            throw new OAuthException('invalid_grant', 'The confirmed refresh lifetime changed before the device code was exchanged.');
+        }
+    }
+
+    public static function freshUserCode(): string
+    {
+        $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        $code = '';
+        for ($i = 0; $i < 8; $i++) {
+            if ($i === 4) {
+                $code .= '-';
+            }
+            $code .= $alphabet[random_int(0, strlen($alphabet) - 1)];
+        }
+        return $code;
+    }
 
     /**
      * Resolve the chain revoker (constructor injection in production; container
@@ -308,7 +601,13 @@ final class OAuthIssuer
 
                 $scopes = (array) $row->scopes;
                 $tools = (array) $row->tools;
-                $abilities = (array) $row->abilities;
+                $split = self::splitInternalAbilities((array) $row->abilities);
+
+                if ($split['confirmedTtl'] !== null && $split['confirmedTtl'] !== $this->refreshTokenTtlDays()) {
+                    throw new ConfirmedRefreshPolicyChanged((string) $row->chain_id);
+                }
+
+                $abilities = $split['abilities'];
 
                 // Rotate: revoke the previous access token and mark the row consumed.
                 $this->revoker()->revokeAccessTokenId($row->access_token_id);
@@ -325,6 +624,15 @@ final class OAuthIssuer
                     refreshGrantAlreadyPresent: true,
                 );
             }, 3);
+        } catch (ConfirmedRefreshPolicyChanged $changed) {
+            // A legacy row that carried the internal confirmed lifetime is a
+            // dead grant once the configured lifetime drifts: end the chain
+            // outside the rolled-back transaction so it cannot be revived.
+            $this->revoker()->revokeChain($changed->chainId);
+
+            $this->log('reuse_detected', $clientId, null, ['reason' => 'refresh_policy_changed']);
+
+            throw new OAuthException('invalid_grant', 'The confirmed refresh lifetime changed for this authorization.');
         } catch (RefreshInvalidGrant $invalid) {
             // Ending the chain happens in its own committed transaction AFTER this read
             // transaction has unwound — never "update then throw", which would roll the
@@ -498,6 +806,10 @@ final class OAuthIssuer
     {
         $ttlMinutes = max(1, (int) config('cmf-agent.oauth.access_token_ttl_minutes', 60));
 
+        // Internal issuance markers are never written to an access token or an
+        // OAuth row, even when a legacy row still carries one.
+        $abilities = self::splitInternalAbilities($abilities)['abilities'];
+
         $newToken = $user->createToken(
             \Illuminate\Support\Str::limit('oauth:'.$clientName, 60, ''),
             $abilities,
@@ -555,6 +867,35 @@ final class OAuthIssuer
     }
 
     /**
+     * Separate internal issuance markers (the confirmed refresh lifetime) from
+     * the abilities that are safe to persist on access tokens.
+     *
+     * @param  array<int, mixed>  $abilities
+     * @return array{abilities: list<string>, confirmedTtl: int|null}
+     */
+    private static function splitInternalAbilities(array $abilities): array
+    {
+        $clean = [];
+        $confirmedTtl = null;
+
+        foreach ($abilities as $ability) {
+            if (! is_string($ability)) {
+                continue;
+            }
+
+            if (str_starts_with($ability, self::CONFIRMED_REFRESH_PREFIX)) {
+                $confirmedTtl = (int) substr($ability, strlen(self::CONFIRMED_REFRESH_PREFIX));
+
+                continue;
+            }
+
+            $clean[] = $ability;
+        }
+
+        return ['abilities' => $clean, 'confirmedTtl' => $confirmedTtl];
+    }
+
+    /**
      * Take the stable per-authorization lock. Every mutation on a chain starts here
      * (refresh, replay and revocation), which is what keeps their lock order
      * identical. Returns the locked chain row, or null when it does not exist; a
@@ -571,9 +912,14 @@ final class OAuthIssuer
     }
 
     /**
-     * Resolve the token abilities for a scope/tool request. Must run while the
-     * person is authenticated (consent screen), because AgentTokens::abilities()
-     * filters tools against the person's role.
+     * Internal token abilities: the workspace the token is pinned to (if any),
+     * plus the offline_access bit when a refresh token accompanies it.
+     *
+     * No read/write ability and no tool list is ever written into a CMF token.
+     * `read`/`write` are legacy scope names that old clients may still send;
+     * they are accepted and echoed back but grant nothing. What the person may
+     * actually call is decided on every request from the current role, tenant,
+     * tool availability, business Policy and data range.
      *
      * @param  array<int, string>  $scopes
      * @param  array<int, string>  $tools
@@ -581,48 +927,13 @@ final class OAuthIssuer
      */
     public function abilitiesFor(array $scopes, array $tools, ?string $tenantSlug = null): array
     {
-        $abilities = array_values(array_intersect(['read', 'write'], $scopes));
+        $abilities = [];
 
-        if ($abilities === []) {
-            throw new OAuthException('invalid_scope', 'A read or write scope is required.');
+        if ($tenantSlug !== null && trim($tenantSlug) !== '') {
+            $abilities[] = 'tenant:'.trim($tenantSlug);
         }
 
-        try {
-            $resolved = AgentTokens::abilities($abilities, array_values($tools), $tenantSlug);
-
-            // An empty snapshot must stay distinct from "no tool scope": the
-            // latter means every tool the role allows, which would let a tool
-            // registered after consent become visible. The empty suffix is an
-            // inert marker because no real MCP tool can have an empty name.
-            if ($tools === []) {
-                $resolved[] = 'tool:';
-            }
-
-            return $resolved;
-        } catch (InvalidArgumentException $exception) {
-            throw new OAuthException('invalid_request', $exception->getMessage());
-        }
-    }
-
-    /**
-     * Snapshot the currently role-allowed tools that fit the requested scopes.
-     *
-     * @param  array<int, string>  $scopes
-     * @return list<string>
-     */
-    public function toolsForScopes(array $scopes): array
-    {
-        $canRead = in_array('read', $scopes, true);
-        $canWrite = in_array('write', $scopes, true);
-        $tools = [];
-
-        foreach (AgentTokens::availableTools() as $name => $tool) {
-            if (($canRead && $tool['readOnly']) || ($canWrite && ! $tool['readOnly'])) {
-                $tools[] = $name;
-            }
-        }
-
-        return $tools;
+        return $abilities;
     }
 
     /** @param  array<int, string>  $scopes */

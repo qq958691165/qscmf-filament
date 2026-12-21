@@ -10,6 +10,8 @@ use Laravel\Mcp\Server\Tools\ToolSearch;
 use Laravel\Mcp\Server\Transport\HttpTransport;
 use Packstub\Agents\Mcp\AgentServer;
 use Packstub\Agents\Mcp\AgentTool;
+use Quansitech\Cmf\Agent\Mcp\CmfAgentServer;
+use Quansitech\Cmf\Agent\Mcp\Tools\SystemTool;
 use ReflectionClass;
 use ReflectionProperty;
 
@@ -17,8 +19,14 @@ final class ProtectServerTools
 {
     private const METHODS = [ProtectedListTools::class, ProtectedCallTool::class, ProtectedListResources::class, ProtectedReadResource::class, ProtectedListResourceTemplates::class, ProtectedListPrompts::class, ProtectedGetPrompt::class];
 
+    private const SERVER_ATTRIBUTE = self::class.'.server';
+
     public static function apply(AgentServer $server): void
     {
+        if (app()->bound('request')) {
+            request()->attributes->set(self::SERVER_ATTRIBUTE, $server);
+        }
+
         $property = new ReflectionProperty($server, 'transport');
         $transport = $property->getValue($server);
 
@@ -30,6 +38,23 @@ final class ProtectServerTools
             $property->setValue($server, $transport);
             self::dispatch($server, $receive, $message);
         }));
+    }
+
+    /**
+     * Whether the server handling this request is the fixed CMF entry point.
+     *
+     * SystemTool subclasses (the four fixed entry points, including
+     * cmf_call_tool) rely on CmfToolInvocation bypassing the token read-only
+     * guard, so they must never be exposed or honoured on a host-mounted
+     * AgentServer.
+     */
+    public static function servesFixedEntry(): bool
+    {
+        if (! app()->bound('request')) {
+            return false;
+        }
+
+        return request()->attributes->get(self::SERVER_ATTRIBUTE) instanceof CmfAgentServer;
     }
 
     private static function dispatch(AgentServer $server, Closure $receive, string $message): void
@@ -97,8 +122,26 @@ final class ProtectServerTools
         foreach ($property->getValue($context) as $key => $entry) {
             if (is_array($entry) && $key === ToolSearch::class) {
                 $tools[$key] = self::catalog($entry);
-            } elseif (($tool = self::protect($entry)) !== null) {
-                $tools[$key] = $tool;
+
+                continue;
+            }
+
+            $protected = self::protect($entry);
+
+            if ($protected !== null) {
+                $tools[$key] = $protected;
+
+                continue;
+            }
+
+            // The four fixed CMF entry points are plain tools on purpose: they
+            // must answer before a person has signed in, and only the fixed
+            // CMF server may expose them. Every other tool a packstub server
+            // could not protect is left out, as before.
+            $class = is_object($entry) ? $entry::class : $entry;
+
+            if (self::servesFixedEntry() && is_string($class) && is_a($class, SystemTool::class, true)) {
+                $tools[$key] = $entry;
             }
         }
 

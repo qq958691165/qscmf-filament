@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Quansitech\Cmf\Agent\OAuth\Http;
 
+use Filament\Facades\Filament;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Quansitech\Cmf\Agent\OAuth\ClientAuthenticator;
@@ -44,6 +46,7 @@ final class TokenController
             $result = match ($grant) {
                 'authorization_code' => $this->authorizationCode($request, $client),
                 'refresh_token' => $this->refreshToken($request, $client->client_id, $client->name),
+                'urn:ietf:params:oauth:grant-type:device_code' => $this->deviceCode($request, $client),
                 default => throw new OAuthException('unsupported_grant_type', 'Unsupported grant_type.'),
             };
 
@@ -56,6 +59,41 @@ final class TokenController
     /**
      * @return array{access_token: string, refresh_token: string|null, expires_in: int, scopes: list<string>, tools: list<string>}
      */
+    /** @return array{access_token: string, refresh_token: string|null, expires_in: int, scopes: list<string>, tools: list<string>} */
+    private function deviceCode(Request $request, \Quansitech\Cmf\Agent\OAuth\Models\OAuthClient $client): array
+    {
+        $deviceCode = $request->input('device_code');
+        if (! is_string($deviceCode) || $deviceCode === '') {
+            throw new OAuthException('invalid_request', 'device_code is required.');
+        }
+
+        $row = $this->issuer->findDeviceCode($deviceCode);
+        if ($row === null || $row->client_id !== $client->client_id) {
+            throw new OAuthException('invalid_grant', 'The device code is invalid for this client.');
+        }
+
+        $status = $this->issuer->devicePollStatus($row);
+        if ($status['status'] === 'authorization_pending') {
+            throw new OAuthException('authorization_pending', 'Waiting for the user to approve the device.');
+        }
+        if ($status['status'] === 'slow_down') {
+            // RFC 8628 §3.5：slow_down 要带上放宽后的间隔，脚本据此调大轮询周期。
+            throw new OAuthException('slow_down', 'Poll more slowly.', 400, ['interval' => $status['interval']]);
+        }
+
+        // 审批时校验过租户归属，兑换时再校验一次：审批到兑换之间成员关系可能被收回。
+        // 令牌端点没有浏览器会话，按配置解析 CMF 面板（与 SetUpCmfPanel 同一个面板）。
+        $panel = Filament::getCurrentPanel() ?? Filament::getPanel((string) config('cmf-agent.panel', 'admin'));
+        $tenantIsBound = $panel !== null && $panel->hasTenancy();
+
+        return $this->issuer->exchangeDeviceCode(
+            $client,
+            $deviceCode,
+            (array) ($row->scopes ?? []),
+            $tenantIsBound ? static fn (string $slug): ?Model => DeviceController::resolveTenant($panel, $slug) : null,
+        );
+    }
+
     private function authorizationCode(Request $request, \Quansitech\Cmf\Agent\OAuth\Models\OAuthClient $client): array
     {
         $code = $request->input('code');
@@ -122,6 +160,7 @@ final class TokenController
         return response()->json([
             'error' => $exception->error,
             'error_description' => $exception->errorDescription !== '' ? $exception->errorDescription : $exception->error,
+            ...$exception->extra,
         ], $exception->status)
             ->header('Cache-Control', 'no-store')
             ->header('Pragma', 'no-cache');

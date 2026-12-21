@@ -73,38 +73,60 @@ final class AgentGuidePageTest extends TestCase
         $this->get('/admin/agent-guide')->assertOk();
     }
 
-    /** 两页关键内容必须逐项一致：同一份 partial、同一份数据，不能各写一套。 */
-    public function test_guide_page_shares_the_public_connect_content(): void
+    /**
+     * 两页职责分开：公开页 /agent-connect 是唯一完整文档，后台页只给一段短提示词
+     * 并要求先读公开页，不重复维护协议内容。
+     */
+    public function test_admin_guide_shows_only_a_short_prompt_pointing_at_the_public_page(): void
     {
         $this->actingAs($this->actor(), 'web');
 
-        $public = $this->get('/agent-connect')->assertOk()->getContent();
-        $guide = $this->get('/admin/agent-guide')->assertOk()->getContent();
+        $guide = $this->get('/admin/agent-guide')->assertOk()
+            ->assertSee('id="agent-admin-prompt"', false)
+            ->assertSee('data-copy="agent-admin-prompt"', false)
+            ->assertSee(e(ConnectInstructions::adminPrompt()), false)
+            ->assertSee('https://filament.example.test/agent-connect', false)
+            // 后台页不再维护完整协议：没有四个入口表格、没有设备授权步骤、没有脚本命令。
+            ->assertDontSee('cmf_get_tool_schema', false)
+            ->assertDontSee('urn:ietf:params:oauth:grant-type:device_code', false)
+            ->assertDontSee('claude mcp add', false)
+            ->assertDontSee('data-copy="claude-command"', false)
+            ->assertDontSee(__('Current tool inventory'), false)
+            ->getContent();
 
-        foreach ([
-            __('Agent connection guide'),
-            __('Copy one line below and hand it to your agent. It then connects to this assistant on its own and works as you, inside your role.'),
-            __('MCP server URL'),
-            __('Claude Code: one command'),
-            __('Any agent: one sentence'),
-            __('What happens next'),
-            __('The grant is limited to those scopes and the tools your role allows at confirmation; later role reductions still apply, while tools newly allowed by a role expansion require a new authorization. You can revoke it at any time.'),
-            __('This connection guide contains no account data and is safe to share.'),
-            'id="claude-command"',
-            'id="agent-prompt"',
-            'data-copy="claude-command"',
-            'data-copy="agent-prompt"',
-        ] as $needle) {
-            $this->assertStringContainsString($needle, $public, $needle.' is missing on /agent-connect');
-            $this->assertStringContainsString($needle, $guide, $needle.' is missing on /admin/agent-guide');
-        }
+        $public = $this->get('/agent-connect')->assertOk()
+            ->assertSee(e(ConnectInstructions::publicPrompt()), false)
+            ->assertSee('cmf_get_tool_schema', false)
+            ->getContent();
 
-        foreach ([$public, $guide] as $content) {
-            $this->assertStringNotContainsString('角色变化会在后续使用时生效', $content);
-        }
+        // 长提示词只在公开页；后台页只放短提示词。
+        $this->assertStringNotContainsString(ConnectInstructions::publicPrompt(), $guide);
+        $this->assertStringNotContainsString(ConnectInstructions::adminPrompt(), $public);
     }
 
-    /** 数据也必须是同一份：公开页与面板页都从 ConnectInstructions::viewData() 取。 */
+    public function test_admin_prompt_is_short_and_defers_to_the_public_guide(): void
+    {
+        $prompt = ConnectInstructions::adminPrompt();
+
+        $this->assertStringContainsString('https://filament.example.test/agent-connect', $prompt);
+        $this->assertStringContainsString('完整读完该页面及其官方示例脚本', $prompt);
+        $this->assertStringContainsString('不要猜 MCP 地址、授权地址、工具名、参数', $prompt);
+        $this->assertStringContainsString('cmf_authenticate', $prompt);
+        $this->assertStringContainsString('cmf_list_tools', $prompt);
+
+        // 短提示词不复制协议细节，也不比公开页提示词长。
+        foreach (['/oauth/device/code', '/oauth/token', 'offline_access', 'PKCE', 'authorization_pending'] as $needle) {
+            $this->assertStringNotContainsString($needle, $prompt);
+        }
+
+        $this->assertLessThan(
+            strlen(ConnectInstructions::publicPrompt()),
+            strlen($prompt),
+            '后台短提示词必须比公开页提示词短',
+        );
+    }
+
+    /** 后台页仍从同一份 ConnectInstructions 数据取，地址与公开页一致。 */
     public function test_guide_uses_the_shared_connect_view_data(): void
     {
         $data = ConnectInstructions::viewData();
@@ -112,14 +134,14 @@ final class AgentGuidePageTest extends TestCase
         $this->assertArrayHasKey('enabled', $data);
         $this->assertArrayHasKey('tenantScoped', $data);
         $this->assertSame('https://filament.example.test/mcp', $data['mcpUrl']);
+        $this->assertSame('https://filament.example.test/agent-connect', $data['guideUrl']);
 
         $this->actingAs($this->actor(), 'web');
 
         $this->get('/admin/agent-guide')
             ->assertOk()
-            ->assertSee($data['mcpUrl'], false)
-            ->assertSee(e($data['command']), false)
-            ->assertSee(e($data['prompt']), false)
+            ->assertSee($data['guideUrl'], false)
+            ->assertSee(e($data['adminPrompt']), false)
             ->assertDontSee(__('Current tool inventory'), false);
     }
 
@@ -168,10 +190,10 @@ final class AgentGuidePageTest extends TestCase
         $this->get('/admin/agent-access')->assertNotFound();
         Livewire::test(AgentAccess::class)->assertForbidden();
 
-        // 说明页不受旧配置影响，仍渲染共享的公开接入说明。
+        // 说明页不受旧配置影响，仍渲染短提示词与公开文档入口。
         $this->get('/admin/agent-guide')
             ->assertOk()
-            ->assertSee(__('What happens next'), false);
+            ->assertSee('id="agent-admin-prompt"', false);
     }
 
     /**
@@ -233,7 +255,7 @@ final class AgentGuidePageTest extends TestCase
         $this->assertGuideMaintenanceState();
     }
 
-    /** 租户分段地址同样同步降级：面板页也不展示带 {tenant} 的假地址。 */
+    /** 租户分段地址同样同步降级：面板页也不展示带 {tenant} 的假地址与提示词。 */
     public function test_guide_hides_address_when_path_is_tenant_scoped(): void
     {
         config(['packstub-agents.mcp.path' => 'mcp/{tenant}']);
@@ -245,16 +267,14 @@ final class AgentGuidePageTest extends TestCase
             $this->assertNull($data['mcpUrl']);
             $this->assertNull($data['command']);
             $this->assertNull($data['prompt']);
+            $this->assertNull($data['adminPrompt']);
 
             $this->withServerVariables(['HTTP_HOST' => 'evil.example.test'])
                 ->withHeader('X-Forwarded-Host', 'evil.example.test')
                 ->withHeader('X-Forwarded-Proto', 'http')
                 ->get('/admin/agent-guide?tenant=forged-workspace&url=https://evil.example.test/mcp')
                 ->assertOk()
-                ->assertSee($locale === 'zh_CN' ? '此部署需要工作区专属接入配置' : 'This deployment needs workspace-specific connection settings', false)
-                ->assertSee(__('The MCP address contains a workspace identifier, so this page does not provide a ready-to-use address or connection command. Contact an administrator to confirm whether this deployment supports workspace MCP access and obtain verified settings; do not replace or guess the workspace identifier yourself.'), false)
-                ->assertDontSee(__('Connect from inside the panel'), false)
-                ->assertDontSee(__('This deployment gives every workspace its own address, so there is no single public one. Sign in to the panel and copy the address for your workspace from the agent guide page.'), false)
+                ->assertSee(__('The agent connection is not enabled yet, so there is no prompt to hand out.'), false)
                 ->assertDontSee('https://filament.example.test/mcp', false)
                 ->assertDontSee('forged-workspace', false)
                 ->assertDontSee('evil.example.test', false)
@@ -275,9 +295,61 @@ final class AgentGuidePageTest extends TestCase
 
         $this->get('/admin/agent-guide')
             ->assertOk()
-            ->assertSee(__('What happens next'), false)
+            ->assertSee('id="agent-admin-prompt"', false)
             ->assertDontSee(__('Current tool inventory'), false)
             ->assertDontSee('registered_test_tool', false);
+    }
+
+    /**
+     * 后台短提示词卡片必须与公开页共用同一份样式与复制脚本：
+     * 之前样式/脚本只写在 connect-guide.blade.php 里，后台页的提示词会溢出视口，
+     * 「复制」按钮也没有任何监听。
+     */
+    public function test_admin_guide_prompt_card_renders_the_shared_styles_and_copy_script(): void
+    {
+        $this->actingAs($this->actor(), 'web');
+
+        $guide = $this->get('/admin/agent-guide')->assertOk()->getContent();
+
+        // 共享容器、复制按钮、目标元素与降级提示同时存在。
+        $this->assertStringContainsString('<div class="cmf-connect-content">', $guide);
+        $this->assertStringContainsString('class="card"', $guide);
+        $this->assertStringContainsString('data-copy="agent-admin-prompt"', $guide);
+        $this->assertStringContainsString('id="agent-admin-prompt"', $guide);
+        $this->assertStringContainsString('data-fallback', $guide);
+
+        // 共享样式：卡片规格与换行规则，避免长提示词在窄屏/横屏下溢出视口。
+        $this->assertStringContainsString('.cmf-connect-content .card {', $guide);
+        $this->assertStringContainsString('.cmf-connect-content .card-head {', $guide);
+        $this->assertStringContainsString('.cmf-connect-content pre {', $guide);
+        $this->assertStringContainsString('white-space: pre-wrap;', $guide);
+        $this->assertStringContainsString('word-break: break-word;', $guide);
+        $this->assertStringContainsString('overflow-wrap: anywhere;', $guide);
+
+        // 共享脚本：监听 [data-copy]，使用 Clipboard API 并提供降级提示与文案恢复。
+        $this->assertStringContainsString("closest('.cmf-connect-content [data-copy]')", $guide);
+        $this->assertStringContainsString('navigator.clipboard.writeText', $guide);
+        $this->assertStringContainsString('[data-fallback]', $guide);
+        $this->assertStringContainsString("getAttribute('data-copied')", $guide);
+
+        // 公开页继续渲染同一份共享样式与脚本，且自己的复制目标仍完整。
+        $public = $this->get('/agent-connect')->assertOk()->getContent();
+
+        foreach ([
+            '.cmf-connect-content .card {',
+            '.cmf-connect-content pre {',
+            'white-space: pre-wrap;',
+            "closest('.cmf-connect-content [data-copy]')",
+            'navigator.clipboard.writeText',
+        ] as $shared) {
+            $this->assertStringContainsString($shared, $public);
+            $this->assertStringContainsString($shared, $guide);
+        }
+
+        $this->assertStringContainsString('data-copy="agent-prompt"', $public);
+        $this->assertStringContainsString('id="agent-prompt"', $public);
+        $this->assertStringContainsString('data-copy="claude-command"', $public);
+        $this->assertStringContainsString('id="claude-command"', $public);
     }
 
     // ---------------------------------------------------------------
@@ -288,7 +360,7 @@ final class AgentGuidePageTest extends TestCase
     {
         $this->get('/admin/agent-guide')
             ->assertOk()
-            ->assertSee(__('Agent MCP is not enabled yet'), false)
+            ->assertSee(__('The agent connection is not enabled yet, so there is no prompt to hand out.'), false)
             ->assertDontSee('claude mcp add', false)
             ->assertDontSee('data-copy=', false);
     }

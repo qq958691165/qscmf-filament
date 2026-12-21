@@ -30,9 +30,12 @@ use Symfony\Component\HttpFoundation\RedirectResponse;
  * answer with a 302 straight back to the client. A Livewire component submits
  * through /livewire/update, which cannot honour that contract.
  *
- * Consent is a scoped grant: the token carries the requested read/write
- * abilities plus a snapshot of the tool names the role allowed at confirmation.
- * The role is checked again on every later tool call.
+ * Consent names a client and a person, nothing more: the token carries no
+ * read/write grant and no tool list. What that person may call is computed on
+ * every later request from the current role, tenant, tool availability,
+ * business Policy and data range, so a role change applies immediately and no
+ * new consent is needed. `read`/`write` are still accepted in `scope` for old
+ * clients but grant nothing.
  */
 final class AuthorizeController
 {
@@ -61,10 +64,6 @@ final class AuthorizeController
 
             $this->assertPkce($challenge, $method);
             $scopes = $this->issuer->normalizeScopes($request->query('scope'));
-
-            if (array_intersect($scopes, ['read', 'write']) === []) {
-                throw new OAuthException('invalid_scope', 'A read or write scope is required.');
-            }
         } catch (OAuthException $exception) {
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }
@@ -166,10 +165,6 @@ final class AuthorizeController
 
             $this->assertPkce($challenge, $method);
             $scopes = $this->issuer->normalizeScopes($request->input('scope'));
-
-            if (array_intersect($scopes, ['read', 'write']) === []) {
-                throw new OAuthException('invalid_scope', 'A read or write scope is required.');
-            }
         } catch (OAuthException $exception) {
             return $this->redirectWith($redirectUri, $this->errorParams($exception, $state));
         }
@@ -195,13 +190,12 @@ final class AuthorizeController
         }
 
         try {
-            $tools = $this->issuer->toolsForScopes($scopes);
             $issued = $this->issuer->issueCode(
                 $actor,
                 $client,
                 $redirectUri,
                 $scopes,
-                $tools,
+                [],
                 $challenge,
                 $tenantSlug,
                 $pending['will_issue_refresh_token'],

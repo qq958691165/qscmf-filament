@@ -41,6 +41,9 @@ final class AgentPlugin implements Plugin
      */
     public const MANUAL_TOKEN_PAGE = 'Manage:AgentToken:Manual';
 
+    /** Whether this plugin instance configured the panel's Packstub chat integration. */
+    private bool $managesPanel = false;
+
     public static function make(): static
     {
         return app(self::class);
@@ -51,11 +54,19 @@ final class AgentPlugin implements Plugin
         return self::ID;
     }
 
+    /** Whether this plugin instance configured the panel's Packstub chat integration. */
+    public function managesAgentPanel(): bool
+    {
+        return $this->managesPanel;
+    }
+
     public function register(Panel $panel): void
     {
         if (! self::supportsPanel($panel) || $panel->hasPlugin('packstub-agents')) {
             return;
         }
+
+        $this->managesPanel = true;
 
         $panel->plugin(AgentsPlugin::make()
             ->name(config('cmf-agent.name'))
@@ -131,7 +142,8 @@ final class AgentPlugin implements Plugin
      * 判定一个 actor 是否拥有工具所需的粗粒度 ability。
      *
      * read/write 是能力位（宿主常不定义对应 Gate）：宿主未显式定义时，已认证 actor 视为可过，
-     * 真正把关仍由令牌 ability、每资源 create/update/viewAny/view Gate、逐工具 tool:{name} 授权承担。
+     * 真正把关仍由每资源 create/update/viewAny/view Gate 与业务 Policy 承担；访问令牌只证明身份，
+     * 不再携带 read/write 能力或 tool:{name} 逐工具授权（已按已确认方案取消）。
      * 宿主显式定义了对应 Gate 时，必须以宿主结果为准。
      */
     private static function actorMay(Authenticatable $actor, string $ability): bool

@@ -127,8 +127,9 @@ return [
         | A write tool is a much larger capability than a read tool, so a
         | deployment opts in twice: once here, and once per resource by listing
         | 'create' / 'update' in that resource's tools. delete is deliberately
-        | never generated. require_explicit_scope additionally keeps an
-        | unscoped MCP token from driving a write tool.
+        | never generated. Who may actually write is decided on every call from
+        | the current role (write ability), the resource create/update Gate and
+        | the business Policy - never from the shape of the access token.
         |
         */
         // 写工具（create/update）只对默认数据库连接上的资源生成与执行：非默认连接资源仅保留
@@ -136,6 +137,9 @@ return [
         'write_tools' => [
             'enabled' => env('CMF_AGENT_WRITE_TOOLS', false),
 
+            // 已废弃，保留只为兼容旧配置：读写分开授权与逐工具授权已按已确认方案取消。
+            // 无论 true 还是 false，OAuth/CMF 访问令牌都不再要求点名 tool:{name}，
+            // 写工具是否可用只看当前角色、资源 Gate 与业务 Policy。
             'require_explicit_scope' => true,
 
             // 版本表名由 WriteVersionStore::TABLE 单一常量提供（运行时与迁移共用），不再支持自定义表名配置。
@@ -177,6 +181,9 @@ return [
         'refresh_token_ttl_days' => 1,
 
         'code_ttl_seconds' => 300,
+        // RFC 8628-style device flow shown in the official integration script.
+        'device_code_ttl_seconds' => (int) env('CMF_AGENT_DEVICE_CODE_TTL_SECONDS', 600),
+        'device_poll_interval_seconds' => (int) env('CMF_AGENT_DEVICE_POLL_INTERVAL_SECONDS', 5),
 
         'dynamic_client_registration' => true,
 
@@ -198,6 +205,8 @@ return [
             'authorize' => '30,1',
             'register' => '10,60',
             'revoke' => '60,1',
+            // Each endpoint has its own named limiter, so these never share a bucket.
+            'mcp' => '60,1',
         ],
     ],
 

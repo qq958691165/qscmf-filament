@@ -7,7 +7,7 @@
     <title>{{ __('Agent connection guide') }}</title>
     <style>
         body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #f3f4f6; margin: 0; color: #111827; }
-        .page { max-width: 680px; margin: 40px auto; padding: 0 16px 48px; }
+        .page { max-width: 760px; margin: 40px auto; padding: 0 16px 48px; }
     </style>
 </head>
 <body>
@@ -18,6 +18,13 @@
             'mcpUrl' => $mcpUrl,
             'command' => $command,
             'prompt' => $prompt,
+            'adminPrompt' => $adminPrompt,
+            'baseUrl' => $baseUrl,
+            'guideUrl' => $guideUrl,
+            'scriptUrl' => $scriptUrl,
+            'deviceAuthorizationUrl' => $deviceAuthorizationUrl,
+            'verificationUrl' => $verificationUrl,
+            'tokenUrl' => $tokenUrl,
         ])
     </main>
 </body>

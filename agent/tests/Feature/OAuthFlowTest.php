@@ -65,7 +65,10 @@ final class OAuthFlowTest extends TestCase
             ->assertOk()
             ->assertSee('Test actor')
             ->assertSee('actor@example.test')
-            ->assertSee(__('Read access'), false)
+            ->assertSee(__('What this allows'), false)
+            ->assertSee(__('Act as you'), false)
+            ->assertDontSee(__('Read access'), false)
+            ->assertDontSee(__('Write access'), false)
             ->assertDontSee('registered_test_tool');
 
         $code = $this->approve($client, $challenge, 'read offline_access', 'state-123');
@@ -80,9 +83,10 @@ final class OAuthFlowTest extends TestCase
         $access = (string) $token->json('access_token');
         $refresh = (string) $token->json('refresh_token');
 
+        // 令牌不再按 scope 收窄：当前角色允许的读写工具都在清单里。
         $this->mcp($access)->assertOk()
             ->assertJsonFragment(['name' => 'registered_test_tool'])
-            ->assertJsonMissing(['name' => 'writing_test_tool']);
+            ->assertJsonFragment(['name' => 'writing_test_tool']);
 
         $rotated = $this->refresh($client, $refresh)->assertOk();
         $access2 = (string) $rotated->json('access_token');
@@ -169,7 +173,8 @@ final class OAuthFlowTest extends TestCase
             ->assertOk()
             ->assertJsonPath('issuer', url('/'))
             ->assertJsonPath('code_challenge_methods_supported.0', 'S256')
-            ->assertJsonFragment(['grant_types_supported' => ['authorization_code', 'refresh_token']]);
+            ->assertJsonFragment(['grant_types_supported' => ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code']])
+            ->assertJsonPath('device_authorization_endpoint', url('/oauth/device/code'));
     }
 
     /**
@@ -185,15 +190,14 @@ final class OAuthFlowTest extends TestCase
         $this->get($this->authorizeUrl($client, $challenge, 'read write offline_access', 'zh-1'))
             ->assertOk()
             ->assertSee(__('Authorize :client', ['client' => 'Test Client']), false)
-            ->assertSee(__('Requested scopes'), false)
-            ->assertSee(__('read scope'), false)
-            ->assertSee(__('write scope'), false)
-            ->assertSee(__('offline access scope'), false)
-            ->assertSee(__('Read access'), false)
-            ->assertSee(__('Write access'), false)
+            ->assertSee(__('What this allows'), false)
+            ->assertSee(__('Act as you'), false)
             ->assertSee(__('Offline access'), false)
             ->assertSee(__('Deny'), false)
             ->assertSee(__('Authorize'), false)
+            // 同意页不再展示读写分开授权：没有 read/write 权限块。
+            ->assertDontSee(__('Read access'), false)
+            ->assertDontSee(__('Write access'), false)
             // 协议字段不翻译：隐藏域与决策按钮仍是原值。
             ->assertSee('name="scope" value="read write offline_access"', false)
             ->assertSee('name="decision" value="approve"', false)
@@ -303,21 +307,26 @@ final class OAuthFlowTest extends TestCase
         ]);
     }
 
+    /**
+     * 业务调用统一走四个固定入口：tools/list 不再暴露业务工具，所以清单与调用
+     * 都经 cmf_list_tools / cmf_call_tool，答案再被整理成原来的形状。
+     */
     private function mcp(?string $token = null, ?string $tool = null, array $arguments = []): TestResponse
     {
         $this->app['auth']->forgetGuards();
         $this->flushSession();
-        $headers = ['Accept' => 'application/json, text/event-stream'];
 
-        if ($token !== null) {
-            $headers['Authorization'] = 'Bearer '.$token;
+        if ($token === null) {
+            return $this->postJson('/mcp', [
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'tools/call',
+                'params' => ['name' => 'cmf_list_tools', 'arguments' => (object) []],
+            ], ['Accept' => 'application/json, text/event-stream']);
         }
 
-        return $this->postJson('/mcp', [
-            'jsonrpc' => '2.0',
-            'id' => 1,
-            'method' => $tool === null ? 'tools/list' : 'tools/call',
-            'params' => $tool === null ? [] : ['name' => $tool, 'arguments' => (object) $arguments],
-        ], $headers);
+        return $tool === null
+            ? $this->listMcpTools($token)
+            : $this->callMcpTool($token, $tool, $arguments);
     }
 }

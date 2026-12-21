@@ -33,11 +33,7 @@ final class ConnectInstructions
         return str_contains(self::path(), '{tenant}');
     }
 
-    /**
-     * 两处接入说明页共用的视图数据：公开页控制器与面板内 agent-guide 页都取这一份。
-     *
-     * @return array{enabled: bool, tenantScoped: bool, mcpUrl: string|null, command: string|null, prompt: string|null}
-     */
+    /** @return array<string, mixed> */
     public static function viewData(): array
     {
         $enabled = self::enabled();
@@ -49,7 +45,14 @@ final class ConnectInstructions
             'tenantScoped' => $tenantScoped,
             'mcpUrl' => $address,
             'command' => $address === null ? null : self::claudeCommand(),
-            'prompt' => $address === null ? null : self::agentPrompt(),
+            'prompt' => $address === null ? null : self::publicPrompt(),
+            'adminPrompt' => $address === null ? null : self::adminPrompt(),
+            'baseUrl' => self::baseUrl(),
+            'guideUrl' => self::publicGuideUrl(),
+            'scriptUrl' => self::scriptUrl(),
+            'deviceAuthorizationUrl' => self::deviceAuthorizationUrl(),
+            'verificationUrl' => self::verificationUrl(),
+            'tokenUrl' => self::tokenUrl(),
         ];
     }
 
@@ -82,19 +85,69 @@ final class ConnectInstructions
             .self::shellArgument(self::mcpUrl());
     }
 
-    /**
-     * 复制给任意 agent 的中文提示词。
-     *
-     * 固定按 zh_CN 渲染：这句话是贴给用户自己的中文 agent 对话的，不能跟着面板
-     * locale（宿主默认 en）变成英文——用户复制走的就是这段中文。
-     */
-    public static function agentPrompt(): string
+    public static function publicGuideUrl(): string
     {
-        return trans(
-            'Please add :url as an HTTP MCP server and connect with the OAuth authorization code flow (PKCE). When the consent page opens, let me check the requested read/write access and confirm once. Once the grant is done, list the tools you were allowed to use so we can confirm the connection works. If this client cannot add a server like that, tell me which settings screen to use instead.',
-            ['url' => self::mcpUrl()],
-            'zh_CN',
-        );
+        return self::baseUrl().'/agent-connect';
+    }
+
+    public static function deviceAuthorizationUrl(): string
+    {
+        return self::baseUrl().'/'.self::oauthPath().'/device/code';
+    }
+
+    public static function verificationUrl(): string
+    {
+        return self::baseUrl().'/'.self::oauthPath().'/device';
+    }
+
+    public static function tokenUrl(): string
+    {
+        return self::baseUrl().'/'.self::oauthPath().'/token';
+    }
+
+    public static function scriptUrl(): string
+    {
+        return self::baseUrl().'/agent-connect/script.py';
+    }
+
+    /**
+     * 公开页上交给 Agent 的完整提示词。它面向能力较弱的模型：编号步骤、逐条禁止项、
+     * 明确的成功条件与错误分支。协议细节不在这里重复，只指向本页与官方脚本。
+     */
+    public static function publicPrompt(): string
+    {
+        return implode("\n", [
+            '你要把当前 Agent 接入 CMF 的 MCP 服务。请严格按下面的编号步骤执行，不要跳过、不要自行发挥。',
+            '1. 完整读一遍公开文档 '.self::publicGuideUrl().'，并读完官方脚本 '.self::scriptUrl().'。协议、地址、端点、工具名、参数一律以这两处为准，不要凭记忆或经验推测。',
+            '2. 先检查运行环境。若没有 Python 3.10 或更高版本、或缺少文档写明的依赖，立即停下并说明具体缺什么；不要换用其他客户端、自己实现授权流程或猜一个端点。',
+            '3. 只使用本页提供的那一个官方脚本和本页示例命令。不要自己写 OAuth 流程，不要占用 localhost 回调端口，不要向用户索取或复述密码、Cookie、Token。',
+            '4. 运行官方脚本发起设备授权。把脚本打印的确认地址和确认码原样告诉用户，请用户在浏览器里登录本系统并确认一次。不要代替用户输入密码，不要把凭证贴进聊天。',
+            '5. 等脚本轮询结束。用户拒绝或确认码过期就停止并如实报告；不要改用猜测的端点继续轮询，也不要在收到 HTTP 403 后重新发起授权。',
+            '6. 授权成功后先调用 cmf_authenticate 确认连接状态，再调用 cmf_list_tools 取当前用户此刻可用的全部业务工具，完整读完这份清单再继续。',
+            '7. 选定工具后先调用 cmf_get_tool_schema，按工具名取到完整入参 schema；再调用 cmf_call_tool，工具名与参数必须与 schema 完全对应。不要猜工具名或参数。',
+            '8. 任何写操作前先用只读工具核对当前状态。写操作超时或结果不明时，先重新读取状态再决定是否重试，绝不盲目重复写。',
+            '9. 只有 HTTP 401 才重跑官方脚本重新授权；HTTP 403 表示当前身份没有该权限，不要重新登录或换身份，向用户说明需要补充的角色或权限。',
+            '10. 只有在确实拿到当前用户的工具清单、并完成双方约定的只读验证之后，才能报告接入成功。任何一步失败都报告具体步骤与原始错误信息，不要声称已经可用。',
+        ]);
+    }
+
+    /**
+     * 后台说明页的短提示词：只负责把 Agent 引到公开页并照做，不重复维护完整协议。
+     */
+    public static function adminPrompt(): string
+    {
+        return implode("\n", [
+            '请按以下要求接入 CMF 的 Agent：',
+            '1. 打开 '.self::publicGuideUrl().'，完整读完该页面及其官方示例脚本，并以它作为唯一依据执行。',
+            '2. 不要猜 MCP 地址、授权地址、工具名、参数或客户端配置，不要参考其他文档，也不要自造 OAuth 回调。',
+            '3. 按公开页说明申请设备授权：运行其官方脚本，把显示的确认地址与确认码告诉用户，等脚本轮询到用户确认或拒绝为止。',
+            '4. 用 cmf_authenticate 与 cmf_list_tools 核对连接与工具清单，取一次工具 schema 并完成约定的只读验证后再报告成功。遇到 401 重跑脚本，遇到 403 申请权限而不是重新登录；任何情况下都不要向用户索取密码。',
+        ]);
+    }
+
+    private static function oauthPath(): string
+    {
+        return trim((string) config('cmf-agent.oauth.path', 'oauth'), '/');
     }
 
     private static function path(): string
