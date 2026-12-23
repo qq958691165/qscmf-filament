@@ -74,6 +74,8 @@ final class AssistantSettingsPageTest extends TestCase
     public function test_agent_management_group_holds_agent_guide_and_assistant_settings(): void
     {
         $this->actingAs($this->actor('nav-admin@example.test', ['manage_assistant']), 'web');
+        // 「Agent管理」分组在面板 boot 阶段登记（与请求期 SetUpPanel 中间件同一路径）。
+        Filament::bootCurrentPanel();
 
         $this->assertSame('Agent管理', AgentPlugin::NAVIGATION_GROUP);
         $this->assertSame('Agent管理', AgentGuide::getNavigationGroup());
@@ -91,6 +93,8 @@ final class AssistantSettingsPageTest extends TestCase
     {
         Filament::getPanel('admin')->navigationGroups(['新闻管理', '权限管理']);
         $this->actingAs($this->actor('nav-host@example.test', ['manage_assistant']), 'web');
+        // 宿主分组登记完成后再启动面板，插件在 boot 阶段追加「Agent管理」分组。
+        Filament::bootCurrentPanel();
 
         $registered = app(\Filament\Navigation\NavigationManager::class)->getNavigationGroups();
         $this->assertContains('新闻管理', $registered);
@@ -106,6 +110,7 @@ final class AssistantSettingsPageTest extends TestCase
     public function test_user_without_permission_cannot_see_menu_or_open_the_page(): void
     {
         $this->actingAs($this->actor('plain@example.test'), 'web');
+        Filament::bootCurrentPanel();
 
         $group = $this->navigationGroup('Agent管理');
         $this->assertNotNull($group);

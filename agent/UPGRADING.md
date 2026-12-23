@@ -1,6 +1,6 @@
 # Agent OAuth-only 升级说明
 
-本说明对应包含 OAuth、ResourceTools、prestart 和默认花费限制变更的版本（PR #12），不是既有已发布版本号承诺。发布者应明确版本与变更范围后再发布；生产配置、迁移和部署须另行批准。
+本说明对应包含 OAuth、ResourceTools、prestart 和默认花费限制变更的版本（PR #12），不是既有已发布版本号承诺。发布者应明确版本与变更范围后再发布；生产配置、迁移和部署须另行批准。本说明同时覆盖 PR #15 的后台「助手设置」页（`Manage:AgentAssistant`、迁移 `2026_12_23_000001`）。
 
 ## 行为变化与客户端迁移
 
@@ -23,6 +23,7 @@
 4. 以最终版本完成 OAuth 授权、角色/租户/业务 Policy 拒绝、令牌刷新/撤销、聊天首轮流式和说明页回归。当前插件只支持指定的非租户面板，租户路径部署需单独确认，不要把占位符地址交给客户端。
 5. 自动资源工具默认关闭；写工具还需全局及逐资源显式启用，不生成 delete。外部 MCP 写入没有聊天逐次审批弹窗，需核对字段策略并按最小角色授权；权限实时跟随当前账号角色、租户、工具可用性与业务 Policy/数据范围，没有工具快照，也不再区分 read/write 令牌能力。
 6. 六项花费限制的 env 未设置时默认为 null（不限）；显式值仍生效，运营层覆盖仍可适用。通过 `cmf-agent.spend_limits` 或其 AGENT_* env 配置这六项，不要依赖宿主 `packstub-agents.limits` 同名项覆盖模块 boot 合并。`prompt_max_chars` 保留 2000。发布前评估费用风险并配置所需限额。
+7. 后台「助手设置」页（PR #15）的升级步骤：执行迁移创建 `cmf_agent_assistant_settings`；为需要修改助手 LLM 配置的管理员授予 `Manage:AgentAssistant`（未授予者看不到菜单项，页面与动作返回 403；该 ability 与 `Manage:AgentToken` 分开）；启用 `config:cache` 的宿主升级后须重建配置缓存（`php artisan config:cache`），并重启常驻进程与队列 worker，让启动时与任务前的配置应用使用新代码。没有保存记录时助手保持原有 `config/ai.php` 与环境变量行为；后台保存后会覆盖运行时 `ai.providers.<provider>`、`packstub-agents.provider`、`packstub-agents.failover` 与 `packstub-agents.models.<provider>`，详见 [README](README.md)。
 
 ## 生产迁移的真实影响
 
@@ -34,10 +35,13 @@
 | `database/migrations/2026_12_13_000001_add_user_lookup_index_to_cmf_agent_oauth_chains.php` | 为 OAuthChain 的 user_type + user_id 授权列表查询补复合索引；已有等价索引时跳过 | down 仅在存在本迁移命名的索引时删除；不删除授权数据 |
 | `database/migrations/2026_12_14_000001_enforce_binary_user_type_collation.php` | 在 MySQL/MariaDB 把 chains/codes/tokens 的 `user_type` 改为 `utf8mb4_bin`，使 morph type 大小写严格隔离；SQLite 无操作，运行时 owner 查询也不依赖该迁移 | down 有意为空，不回退为大小写不敏感比较 |
 | `database/migrations/2026_12_14_000002_backfill_legacy_oauth_refresh_expiry.php` | 对 `refresh_token_hash` 非空且 `refresh_expires_at` 为 null 的历史行，按 `created_at + 30 天` 回填；无 refresh token 的行保持 null | down 有意为空，避免重新引入 null=永不过期的歧义 |
+| `database/migrations/2026_12_23_000001_create_cmf_agent_assistant_settings_table.php` | 创建 cmf_agent_assistant_settings，保存后台「助手设置」页的单行当前配置（provider、base_url、model、加密的 api_key、updated_by）；表已存在时跳过 | down 删除该表及已保存的设置与密钥密文；删除后助手回退到 `config/ai.php` 与环境变量 |
 
 补偿迁移不是“撤销所有旧令牌”：只按无链 OAuth token 记录中的 access_token_id 删除对应 PAT；无关手动 PAT 不在该筛选范围。全新安装的基础迁移已经创建链结构，通常没有旧授权需要撤销；升级前仍须检查实际数据。
 
-实现依据：上述迁移、`src/Http/AuthorizeMcpAccess.php`、`src/AgentPlugin.php`、`src/CmfAgentServiceProvider.php`、`src/OAuth/OAuthIssuer.php`。这不是迁移命令的自动执行指令。
+实现依据：上述迁移、`src/Http/AuthorizeMcpAccess.php`、`src/AgentPlugin.php`、`src/CmfAgentServiceProvider.php`、`src/OAuth/OAuthIssuer.php`、`src/Assistant/AssistantSettings.php`、`src/Pages/AssistantSettingsPage.php`、`config/cmf-agent.php`。这不是迁移命令的自动执行指令。
+
+助手设置迁移与页面的回归只在 SQLite 与模拟 HTTP 响应下验证；MySQL / PostgreSQL 实库迁移、真实厂商 `/models` 接口联调，以及宿主自行预置 `packstub-agents.platform_keys` 时的覆盖行为尚未验证。
 
 ## 回滚边界
 

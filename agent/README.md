@@ -149,6 +149,34 @@ php artisan config:clear
 
 仅想先看页面结构、暂时没有 Key 时，可以临时设置 `AGENT_ENABLED=true` 让页面可见；但发送消息仍需真实 Provider Key。
 
+### 后台「助手设置」页
+
+管理员也可以在面板里修改助手的 LLM 配置，不必改 `.env` 或 `config/ai.php`：页面地址为 `/admin/agent-assistant-settings`（实际面板前缀以宿主为准），位于导航分组「Agent管理」，与「Agent 接入」页并列。
+
+- **权限**：页面与全部动作受独立 ability `Manage:AgentAssistant` 保护，宿主需像 `Manage:AgentToken` 一样在 Gate 中定义它。没有该 ability 的用户看不到菜单项，直接访问页面或调用动作返回 403。该 ability 与 `Manage:AgentToken` 分开：能管理 OAuth 令牌不等于能改助手配置。
+- **可配置项**：提供商（取自 `cmf-agent.assistant.providers`，内置 DeepSeek、通义千问（百炼 DashScope 兼容模式）、智谱 GLM、Kimi、硅基流动、火山方舟，以及 OpenAI 兼容的自定义 Base URL）、Base URL、模型名、API Key。模型名可手填，也可用「获取模型」按当前 Base URL 与密钥请求 `GET {base_url}/models` 拉取候选；「测试连接」会按当前表单值发起一次最小文本请求。
+- **保存与生效**：保存写入 `cmf_agent_assistant_settings`（见迁移 `2026_12_23_000001_create_cmf_agent_assistant_settings_table.php`）的单行当前设置，立即改写运行时配置：`ai.providers.<provider>` 的 `driver` / `url` / `key` / `models.text.default`、`packstub-agents.provider`、`packstub-agents.failover`（清空）与 `packstub-agents.models.<provider>`（auto / fast / deep 都指向所选模型），并清除该 provider 已缓存的 AI 实例。同样的应用会在应用启动时和每个队列任务执行前各做一次，因此长驻 worker 也会跟随后台保存的配置。没有任何保存记录时助手保持原来的 `config/ai.php` 与环境变量行为不变。
+- **密钥存储与回显**：保存的 API Key 用宿主 `APP_KEY` 加密后写入数据库（Eloquent `encrypted` 转换），页面与表单读取接口从不回显密钥，只提示当前是否已配置。APP_KEY 轮换后旧密文无法解密，会视为未配置，需要重新填写。
+- **留空与清除语义**：
+  - 首次保存且 API Key 留空：不保存密钥，继续使用环境或 `config/ai.php` 中的 Key。
+  - 同一提供商再次保存且留空：保留已保存的密钥不变。
+  - 切换到另一提供商并填写新密钥：以新密钥覆盖保存。
+  - 切换到另一提供商但留空：清除已保存的旧密钥（不会带到新提供商），新提供商回退到环境或 `config/ai.php` 中的配置；之后切回原提供商时旧密钥不会恢复，需要重新填写。
+  - 「清除密钥」动作：删除已保存的密钥，回退到环境或 `config/ai.php` 中的 Key；若环境中也没有 Key，助手将无法对话，页面会提示。
+- **Base URL 校验**：只接受 http/https，且 http 仅允许 `localhost`、`127.0.0.1`、`::1`；不允许携带用户名密码、查询串或锚点，末尾 `/` 会被去掉。任意 https 地址都会被接受；测试连接与拉取模型列表会把密钥（本次输入、已保存或环境中的 Key）发往该地址，保存后的对话请求也会使用该地址。因此拥有 `Manage:AgentAssistant` 等价于可以更改助手的出口地址并把密钥发往该地址，只应授予可信管理员。
+
+`cmf-agent.assistant` 配置项：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `providers` | 内置 7 项 | 提供商目录：键名 => `label`、`driver`、`url`、`model`。每个条目都会成为运行时 `ai.providers.<key>`；非原生驱动的厂商使用 `openai-compatible` 驱动。 |
+| `timeout` | `15` | 「测试连接」最小文本请求的超时秒数。 |
+| `models_timeout` | `10` | `GET {base_url}/models` 请求的超时秒数（连接超时最多 5 秒）。 |
+| `models_cache_ttl` | `300` | 拉取到的模型列表缓存秒数；缓存键是 provider、Base URL 与密钥的 SHA-256 哈希，不保存密钥本身。 |
+| `models_max_bytes` | `1048576` | `/models` 响应体大小上限（字节）。 |
+
+未验证边界：MySQL / PostgreSQL 实库迁移、真实厂商 `/models` 接口联调，以及宿主自行预置 `packstub-agents.platform_keys` 时的覆盖行为尚未验证（动态 provider 不登记进 `platform_keys`，但宿主预置同名条目时的行为未验证）；现有回归只在 SQLite 与模拟 HTTP 响应下执行。
+
 ## 配置
 
 `config/cmf-agent.php`：

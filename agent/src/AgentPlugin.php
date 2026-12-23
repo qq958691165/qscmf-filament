@@ -6,8 +6,10 @@ namespace Quansitech\Cmf\Agent;
 
 use Filament\Contracts\Plugin;
 use Filament\Facades\Filament;
+use Filament\Navigation\NavigationGroup;
 use Filament\Panel;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
@@ -55,6 +57,9 @@ final class AgentPlugin implements Plugin
 
     /** Whether this plugin instance configured the panel's Packstub chat integration. */
     private bool $managesPanel = false;
+
+    /** 重复启动面板时按实例身份识别插件自己的对象分组。 */
+    private ?NavigationGroup $navigationGroup = null;
 
     public static function make(): static
     {
@@ -114,14 +119,10 @@ final class AgentPlugin implements Plugin
         // 助手设置页：独立 ability（Manage:AgentAssistant）保护，未授权用户不注册菜单项且 403。
         $panel->pages([AgentGuide::class, AssistantSettingsPage::class]);
 
-        // 一级分组「Agent管理」：Panel::navigationGroups() 是追加（不会清掉宿主已有的
-        // 「权限管理」「新闻管理」等分组），登记后的分组排在宿主未登记分组之前。
-        // 这里登记纯字符串而不是 NavigationGroup 对象：宿主若用字符串登记分组（Filament 常见写法），
-        // Filament v5 的 NavigationManager::get() 在首项为 NavigationGroup 对象、后续为字符串时会
-        // 抛 TypeError（array_map 的 NavigationGroup 类型约束）；字符串登记与两种宿主写法都兼容。
-        // 可折叠来自 Panel 默认 hasCollapsibleNavigationGroups=true；分组不设图标（Filament 不允许
-        // 分组与其菜单项同时带图标，菜单项各自已有图标）。
-        $panel->navigationGroups([self::NAVIGATION_GROUP]);
+        // 一级分组「Agent管理」的登记放在 boot()：register() 发生在面板构建中途（宿主 panel() 链的
+        // ->plugins() 处），此时宿主稍后才追加的分组尚未登记；若此时登记，插件分组会占住已登记数组的
+        // 索引 0，宿主随后追加的 NavigationGroup 对象分组在 Filament 导航排序里会失去显式顺序。
+        // boot() 在宿主 panel() 链全部完成后才执行，届时再按宿主已登记分组的实际类型追加。
 
         // 首轮流式辅助端点：sync 驱动下，前端在第一条消息发送前先建会话，拿到该会话的
         // poll / stream 地址，从而复用「后续轮次」已可用的并行轮询 + EventSource 流式路径。
@@ -186,7 +187,47 @@ final class AgentPlugin implements Plugin
             && config('packstub-agents.mcp.enabled', true);
     }
 
-    public function boot(Panel $panel): void {}
+    /**
+     * 面板启动阶段（请求期由 SetUpPanel 中间件调用 Filament::bootCurrentPanel() 触发）登记导航分组。
+     */
+    public function boot(Panel $panel): void
+    {
+        if (! $this->managesPanel || ! self::supportsPanel($panel)) {
+            return;
+        }
+
+        $this->registerNavigationGroup($panel);
+    }
+
+    /**
+     * 登记一级分组「Agent管理」。
+     *
+     * 必须在面板配置全部完成后的 boot 阶段执行：此时宿主在 panel() 链里追加的分组已经就位，插件分组
+     * 追加在宿主已登记分组之后，不改变宿主已登记分组之间的相对顺序（宿主分组排序与未装插件时一致）。
+     *
+     * 登记形式必须跟随宿主已登记分组的实际类型：Filament v5 的 NavigationManager::get() 只在已登记
+     * 分组首项是 NavigationGroup 对象时，才把对象数组映射成标签数组参与排序（array_search）；首项是
+     * 字符串时该分支被跳过，宿主对象分组的标签在 array_search 里全部落空，权重退化为未登记分组，
+     * 宿主的显式分组顺序随之失效。宿主先以 NavigationGroup 对象登记、插件追加字符串还会直接抛
+     * TypeError。因此首项是 NavigationGroup 对象时登记 NavigationGroup::make(self::NAVIGATION_GROUP)，
+     * 否则（首项为字符串或宿主尚未登记分组）登记字符串。
+     * 两种登记都不显式设置可折叠，沿用 Panel 默认 hasCollapsibleNavigationGroups=true；分组不设图标
+     * （Filament 不允许分组与其菜单项同时带图标，菜单项各自已有图标）。
+     */
+    private function registerNavigationGroup(Panel $panel): void
+    {
+        $registeredGroups = $panel->getNavigationGroups();
+
+        // 面板 boot 早于鉴权，不能为去重求值宿主可能依赖登录用户的动态标签。
+        // 只比较字符串或自身对象的身份；同名对象由 Filament 在渲染时优先匹配宿主分组。
+        $group = Arr::first($registeredGroups) instanceof NavigationGroup
+            ? ($this->navigationGroup ??= NavigationGroup::make(self::NAVIGATION_GROUP))
+            : self::NAVIGATION_GROUP;
+
+        if (! in_array($group, $registeredGroups, true)) {
+            $panel->navigationGroups([$group]);
+        }
+    }
 
     /**
      * 合并三路工具来源：
