@@ -18,7 +18,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\PersonalAccessToken;
-use Packstub\Agents\Facades\Agents;
+use Quansitech\Cmf\Agent\AgentPlugin;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthChain;
 use Quansitech\Cmf\Agent\OAuth\Models\OAuthToken;
 use Quansitech\Cmf\Agent\OAuth\OAuthIssuer;
@@ -55,7 +55,8 @@ class AgentGuide extends Page implements HasTable
 
     public static function getNavigationGroup(): ?string
     {
-        return Agents::agentAccessGroup();
+        // 与「助手设置」同属一级分组「Agent管理」。
+        return AgentPlugin::NAVIGATION_GROUP;
     }
 
     public static function getNavigationLabel(): string

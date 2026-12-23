@@ -230,4 +230,83 @@ return [
         'user_tokens_per_month' => env('AGENT_USER_TOKENS_PER_MONTH'),
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | 助手设置（后台可改的 LLM 配置）
+    |--------------------------------------------------------------------------
+    |
+    | The "助手设置" page (Manage:AgentAssistant) lets an administrator pick the
+    | LLM provider the assistant runs on, its Base URL, model and API key. The
+    | saved row in cmf_agent_assistant_settings is applied on top of the runtime
+    | config at boot (and before every queued job): ai.providers.<provider>,
+    | packstub-agents.provider and packstub-agents.models.<provider>. Without a
+    | saved row the assistant keeps using config/env unchanged.
+    |
+    |  providers          provider key => [label, driver, url, model]. Every
+    |                     entry becomes ai.providers.<key> with that driver; the
+    |                     Chinese vendors without a native laravel/ai driver use
+    |                     the openai-compatible driver with their own Base URL.
+    |                     'custom' is the free-form OpenAI-compatible endpoint.
+    |  timeout            seconds for the "测试连接" minimal text request
+    |  models_timeout     seconds for GET {base_url}/models
+    |  models_cache_ttl   seconds a fetched model list is cached (hash of
+    |                     provider + base URL + key, never the key itself)
+    |  models_max_bytes   response body cap for the /models request
+    |
+    */
+    'assistant' => [
+        'providers' => [
+            'deepseek' => [
+                'label' => 'DeepSeek',
+                'driver' => 'deepseek',
+                'url' => 'https://api.deepseek.com/v1',
+                'model' => 'deepseek-chat',
+            ],
+            'dashscope' => [
+                'label' => '通义千问（百炼 DashScope 兼容模式）',
+                'driver' => 'openai-compatible',
+                'url' => 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                'model' => 'qwen-plus',
+            ],
+            'zhipu' => [
+                'label' => '智谱 GLM',
+                'driver' => 'openai-compatible',
+                'url' => 'https://open.bigmodel.cn/api/paas/v4',
+                'model' => 'glm-4.6',
+            ],
+            'kimi' => [
+                'label' => 'Kimi（月之暗面）',
+                'driver' => 'openai-compatible',
+                'url' => 'https://api.moonshot.cn/v1',
+                'model' => 'kimi-k2-turbo-preview',
+            ],
+            'siliconflow' => [
+                'label' => '硅基流动 SiliconFlow',
+                'driver' => 'openai-compatible',
+                'url' => 'https://api.siliconflow.cn/v1',
+                'model' => 'deepseek-ai/DeepSeek-V3',
+            ],
+            'volcengine' => [
+                'label' => '火山方舟（豆包）',
+                'driver' => 'openai-compatible',
+                'url' => 'https://ark.cn-beijing.volces.com/api/v3',
+                'model' => 'doubao-1-5-pro-32k-250115',
+            ],
+            'custom' => [
+                'label' => 'OpenAI 兼容（自定义 Base URL）',
+                'driver' => 'openai-compatible',
+                'url' => '',
+                'model' => '',
+            ],
+        ],
+
+        'timeout' => 15,
+
+        'models_timeout' => 10,
+
+        'models_cache_ttl' => 300,
+
+        'models_max_bytes' => 1048576,
+    ],
+
 ];

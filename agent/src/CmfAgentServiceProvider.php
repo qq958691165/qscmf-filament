@@ -12,6 +12,7 @@ use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\View\View;
 use Illuminate\Foundation\Exceptions\Handler;
 use Illuminate\Http\Request;
+use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
@@ -29,6 +30,7 @@ use Packstub\FilamentAgents\ChatRenderHook;
 use Packstub\FilamentAgents\Pages\AgentAccess;
 use Packstub\FilamentAgents\Pages\Chat;
 use PDOException;
+use Quansitech\Cmf\Agent\Assistant\AssistantSettings;
 use Quansitech\Cmf\Agent\Http\AuthorizeMcpAccess;
 use Quansitech\Cmf\Agent\Http\EnforceMcpAccess;
 use Quansitech\Cmf\Agent\Http\RunGuardOnlyWhenNeeded;
@@ -59,6 +61,7 @@ final class CmfAgentServiceProvider extends ServiceProvider
 
         $permissions = config('filament-shield.custom_permissions', []);
         $permissions[AgentPlugin::MANAGE_TOKENS] ??= '管理 Agent 授权令牌';
+        $permissions[AgentPlugin::MANAGE_ASSISTANT] ??= '管理 Agent 助手设置';
         config(['filament-shield.custom_permissions' => $permissions]);
 
         $this->app->afterResolving(AgentServer::class, ProtectServerTools::apply(...));
@@ -134,6 +137,17 @@ final class CmfAgentServiceProvider extends ServiceProvider
         $this->registerChatPrestartHook();
         $this->registerTopbarAskButtonHook();
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+
+        // 助手设置（后台可改的 LLM 配置）：启动时应用一次；队列 worker 是长驻进程，
+        // 每个任务开始前再读一次数据库并应用，保证后台改完设置后队列任务也立即用新配置。
+        $this->applyAssistantSettings();
+
+        // 监听器必须走 applyAssistantSettings()：它带 try/catch + Log::warning。
+        // 若直接调用 AssistantSettings::apply()，设置行里非法的 base_url 会让 BaseUrl::normalize()
+        // 抛 InvalidArgumentException，导致宿主所有队列任务失败。
+        $this->app['events']->listen(JobProcessing::class, function (): void {
+            $this->applyAssistantSettings();
+        });
 
         // Registered at boot so the cache / rate-limiter services are already bound;
         // doing it in register() can run before the cache store exists (testbench).
@@ -251,6 +265,20 @@ final class CmfAgentServiceProvider extends ServiceProvider
         $this->publishes([
             __DIR__.'/../database/migrations' => database_path('migrations'),
         ], 'cmf-agent-migrations');
+    }
+
+    /**
+     * 应用后台保存的助手 LLM 设置；没有记录、表未迁移或读取失败时保持 config/env 原行为。
+     */
+    private function applyAssistantSettings(): void
+    {
+        try {
+            app(AssistantSettings::class)->apply();
+        } catch (Throwable $exception) {
+            Log::warning('CMF Agent: 应用助手 LLM 设置失败，已保持 config/env 配置。', [
+                'exception_type' => $exception::class,
+            ]);
+        }
     }
 
     /**

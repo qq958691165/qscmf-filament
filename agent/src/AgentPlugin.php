@@ -14,6 +14,7 @@ use InvalidArgumentException;
 use Packstub\Agents\Facades\Agents;
 use Packstub\FilamentAgents\AgentsPlugin;
 use Quansitech\Cmf\Agent\Pages\AgentGuide;
+use Quansitech\Cmf\Agent\Pages\AssistantSettingsPage;
 use Quansitech\Cmf\Agent\ResourceTools\ResourceToolRegistry;
 use Quansitech\Cmf\Agent\Support\DiscoveredAgentTools;
 use Throwable;
@@ -29,6 +30,17 @@ final class AgentPlugin implements Plugin
     public const ID = 'cmf-agent';
 
     public const MANAGE_TOKENS = 'Manage:AgentToken';
+
+    /**
+     * 「助手设置」页（LLM 提供商 / Base URL / 模型 / API Key）的专用 ability。
+     *
+     * 与 MANAGE_TOKENS 分开：能管理 OAuth 令牌不等于能改助手运行所用的模型与密钥。
+     * 无此 ability 时菜单不显示、路由与所有动作 403。
+     */
+    public const MANAGE_ASSISTANT = 'Manage:AgentAssistant';
+
+    /** 一级导航分组名：「Agent 接入」与「助手设置」都挂在它下面。 */
+    public const NAVIGATION_GROUP = 'Agent管理';
 
     /**
      * 已移除的手动令牌页专用 ability（保留常量仅作恒假的兜底钉子）。
@@ -99,7 +111,17 @@ final class AgentPlugin implements Plugin
 
         // Agent 接入说明页：面板可见即可访问（纯静态说明），不挂 Manage:AgentToken 门槛。
         // 本页是面板唯一的对外接入入口，不提供任何造令牌 UI。
-        $panel->pages([AgentGuide::class]);
+        // 助手设置页：独立 ability（Manage:AgentAssistant）保护，未授权用户不注册菜单项且 403。
+        $panel->pages([AgentGuide::class, AssistantSettingsPage::class]);
+
+        // 一级分组「Agent管理」：Panel::navigationGroups() 是追加（不会清掉宿主已有的
+        // 「权限管理」「新闻管理」等分组），登记后的分组排在宿主未登记分组之前。
+        // 这里登记纯字符串而不是 NavigationGroup 对象：宿主若用字符串登记分组（Filament 常见写法），
+        // Filament v5 的 NavigationManager::get() 在首项为 NavigationGroup 对象、后续为字符串时会
+        // 抛 TypeError（array_map 的 NavigationGroup 类型约束）；字符串登记与两种宿主写法都兼容。
+        // 可折叠来自 Panel 默认 hasCollapsibleNavigationGroups=true；分组不设图标（Filament 不允许
+        // 分组与其菜单项同时带图标，菜单项各自已有图标）。
+        $panel->navigationGroups([self::NAVIGATION_GROUP]);
 
         // 首轮流式辅助端点：sync 驱动下，前端在第一条消息发送前先建会话，拿到该会话的
         // poll / stream 地址，从而复用「后续轮次」已可用的并行轮询 + EventSource 流式路径。
